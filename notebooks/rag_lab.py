@@ -580,7 +580,7 @@ def _(
             mo.ui.table(pd.DataFrame(_rows), selection=None, label="Index build time"),
         ]
     )
-    return (stores,)
+    return stores, vectors
 
 
 @app.cell
@@ -644,12 +644,12 @@ def _(
         stores["faiss_hnsw"].index.hnsw.efSearch = ef_search.value
 
     _t0 = time.perf_counter()
-    _qvec = embedder.embed_query(query.value)
+    query_vector = embedder.embed_query(query.value)
     query_embed_ms = 1000 * (time.perf_counter() - _t0)
 
     _results, _latency = {}, {}
     for _key, _store in stores.items():
-        _results[_key], _latency[_key] = rl.time_search(_store, query.value, _qvec, top_k.value)
+        _results[_key], _latency[_key] = rl.time_search(_store, query.value, query_vector, top_k.value)
 
     _exact_key = next((k for k in ("numpy", "faiss_flat") if k in _results), None)
     _exact = {i for i, _ in _results[_exact_key]} if _exact_key else None
@@ -694,7 +694,7 @@ def _(
             mo.ui.table(compare_df, selection=None, label="Stores compared"),
         ]
     )
-    return retrieved, retrieved_hits
+    return query_vector, retrieved, retrieved_hits
 
 
 @app.cell
@@ -720,7 +720,246 @@ def _(main_store, mo, retrieved, retrieved_hits):
 @app.cell
 def _(mo):
     mo.md(r"""
-    ## 6 · Generate
+    ## 6 · Explore the embeddings
+
+    Retrieval happens in a space with hundreds of dimensions. Three views of it:
+
+    - **Map**: every chunk squeezed into 2-D, with the question placed among them.
+      **PCA** is a linear projection: honest about large distances, but it keeps
+      only a small share of the variance (shown under the chart), so clusters
+      overlap. **UMAP** keeps each point's neighbours together and shows clusters
+      well, but the distance *between* clusters means little. Either way, near in
+      2-D is not always near in the real space: the grey lines join the question
+      to its true top-k, wherever they land.
+    - **Similarity curve**: every chunk's cosine similarity to the question, best
+      first. A cliff after the top few means a clear answer. A flat curve means
+      many chunks look equally relevant: the question is vague, or the answer
+      isn't in the document.
+    - **Parallel coordinates**: one line per chunk across its embedding and BM25
+      scores and ranks. Lines that cross between the two scores are where
+      keyword and semantic search disagree.
+
+    The top-k here is the **exact** embedding top-k (as NumPy finds it), next to
+    the BM25 top-k, so the two methods can be compared whatever store section 5
+    shows.
+    """)
+
+
+@app.cell
+def _(mo, rl):
+    projection = mo.ui.radio(
+        options={f"{k} ({v})": k for k, v in rl.PROJECTIONS.items()},
+        value=f"PCA ({rl.PROJECTIONS['PCA']})",
+        label="Projection",
+    )
+    color_by = mo.ui.dropdown(
+        options=["Top-k (embedding vs BM25)", "Similarity to the question", "Page"],
+        value="Top-k (embedding vs BM25)",
+        label="Colour by",
+    )
+    mo.hstack([projection, color_by], justify="start", gap=2)
+    return color_by, projection
+
+
+@app.cell
+def _(mo, projection, query_vector, rl, time, vectors):
+    _t0 = time.perf_counter()
+    try:
+        with mo.status.spinner(title=f"Projecting {len(vectors)} vectors with {projection.value}…"):
+            chunk_xy, question_xy, projection_info = rl.project_2d(
+                vectors, query_vector, projection.value
+            )
+    except ImportError:
+        mo.stop(True, mo.callout(mo.md("UMAP needs `umap-learn`: run `uv sync --group notebook`."), kind="warn"))
+    projection_s = time.perf_counter() - _t0
+    return chunk_xy, projection_info, projection_s, question_xy
+
+
+@app.cell
+def _(chunk_xy, chunks, query, query_vector, rl, top_k, vectors):
+    scores_df = rl.score_table(vectors, query_vector, chunks, query.value, top_k.value)
+    scores_df["x"], scores_df["y"] = chunk_xy[:, 0], chunk_xy[:, 1]
+    return (scores_df,)
+
+
+@app.cell
+def _():
+    # Colours: the first three categorical slots (the most a scatter can use and
+    # stay colour-blind safe), grey for chunks in neither top-k.
+    TOPK_DOMAIN = ["both", "embedding only", "BM25 only", "neither"]
+    TOPK_RANGE = ["#00b894", "#257de0", "#f47230", "#c4c4c4"]
+    INK = "#191919"
+    return INK, TOPK_DOMAIN, TOPK_RANGE
+
+
+@app.cell
+def _(
+    INK,
+    TOPK_DOMAIN,
+    TOPK_RANGE,
+    alt,
+    color_by,
+    mo,
+    pd,
+    projection,
+    projection_info,
+    projection_s,
+    question_xy,
+    scores_df,
+):
+    _df = scores_df.assign(
+        _order=scores_df["top_k"].map({"neither": 0, "BM25 only": 1, "embedding only": 2, "both": 3})
+    )
+    _tooltip = [
+        alt.Tooltip("chunk:Q"), alt.Tooltip("page:Q"),
+        alt.Tooltip("cosine:Q", format=".3f", title="cosine similarity"),
+        alt.Tooltip("cosine_rank:Q", title="embedding rank"),
+        alt.Tooltip("bm25_rank:Q", title="BM25 rank"),
+        alt.Tooltip("headings:N"), alt.Tooltip("preview:N", title="text"),
+    ]
+    if color_by.value.startswith("Top-k"):
+        _color = alt.Color("top_k:N", scale=alt.Scale(domain=TOPK_DOMAIN, range=TOPK_RANGE),
+                           legend=alt.Legend(title="In the top-k of", orient="top"))
+    elif color_by.value.startswith("Similarity"):
+        _color = alt.Color("cosine:Q", scale=alt.Scale(scheme="blues"),
+                           legend=alt.Legend(title="Cosine similarity", orient="top"))
+    else:
+        _color = alt.Color("page:Q", scale=alt.Scale(scheme="greens"),
+                           legend=alt.Legend(title="Page", orient="top"))
+
+    _qx, _qy = float(question_xy[0]), float(question_xy[1])
+    _links = pd.DataFrame(
+        [dict(x=_qx, y=_qy, x2=r.x, y2=r.y) for r in _df[_df["top_k"].isin(["both", "embedding only"])].itertuples()]
+    )
+    _rules = alt.Chart(_links).mark_rule(color="#9c9c9c", strokeWidth=1, strokeDash=[3, 3]).encode(
+        x=alt.X("x:Q", axis=None), y=alt.Y("y:Q", axis=None), x2="x2:Q", y2="y2:Q"
+    )
+    # A layered chart gets no automatic selection: add a box selection to the points.
+    _brush = alt.selection_interval(name="brush", encodings=["x", "y"])
+    _points = (
+        alt.Chart(_df)
+        .mark_circle(size=90, opacity=0.9, stroke="white", strokeWidth=1.5)
+        .encode(x=alt.X("x:Q", axis=None), y=alt.Y("y:Q", axis=None), color=_color,
+                order="_order:Q", tooltip=_tooltip)
+        .add_params(_brush)
+    )
+    _question = pd.DataFrame([dict(x=_qx, y=_qy, label="question")])
+    _qmark = alt.Chart(_question).mark_point(shape="cross", size=260, filled=True, color=INK).encode(x="x:Q", y="y:Q")
+    _qlabel = alt.Chart(_question).mark_text(dx=10, dy=-10, align="left", color=INK, fontWeight="bold").encode(
+        x="x:Q", y="y:Q", text="label:N"
+    )
+    _note = (
+        f"PCA keeps {100 * projection_info['explained']:.0f}% of the variance in these 2 axes."
+        if "explained" in projection_info else "UMAP axes have no units: read clusters, not distances."
+    )
+    embedding_map = mo.ui.altair_chart(
+        (_rules + _points + _qmark + _qlabel).properties(width="container", height=420),
+        chart_selection=False, legend_selection=False,
+    )
+    mo.vstack([
+        embedding_map,
+        mo.md(f"_{_note} Projected in {projection_s:.1f} s. Drag a box to list those chunks below._"),
+    ])
+    return (embedding_map,)
+
+
+@app.cell
+def _(embedding_map, mo, scores_df):
+    # Layered chart: its .value has no data, so filter the table by the selection.
+    _sel = embedding_map.apply_selection(scores_df) if embedding_map.selections else scores_df.iloc[:0]
+    mo.stop(len(_sel) == 0)
+    mo.ui.table(
+        _sel[["chunk", "page", "top_k", "cosine", "cosine_rank", "bm25_rank", "preview"]]
+        .sort_values("cosine_rank").reset_index(drop=True),
+        selection=None, label=f"{len(_sel)} chunks selected on the map",
+    )
+
+
+@app.cell
+def _(TOPK_DOMAIN, TOPK_RANGE, alt, mo, pd, scores_df, top_k):
+    _df = scores_df.sort_values("cosine_rank")
+    _k = top_k.value
+    _cos = _df["cosine"].to_numpy()
+    _gap = _cos[_k - 1] - _cos[_k] if len(_cos) > _k else None
+    _line = alt.Chart(_df).mark_line(color="#9c9c9c", strokeWidth=2).encode(
+        x=alt.X("cosine_rank:Q", title="Rank (1 = most similar)", scale=alt.Scale(domainMin=1)),
+        y=alt.Y("cosine:Q", title="Cosine similarity to the question", scale=alt.Scale(zero=False)),
+    )
+    _dots = alt.Chart(_df).mark_circle(size=70, opacity=1, stroke="white", strokeWidth=1.5).encode(
+        x="cosine_rank:Q", y="cosine:Q",
+        color=alt.Color("top_k:N", scale=alt.Scale(domain=TOPK_DOMAIN, range=TOPK_RANGE),
+                        legend=alt.Legend(title="In the top-k of", orient="top")),
+        tooltip=[alt.Tooltip("cosine_rank:Q", title="rank"), alt.Tooltip("cosine:Q", format=".3f"),
+                 alt.Tooltip("bm25_rank:Q", title="BM25 rank"), alt.Tooltip("page:Q"),
+                 alt.Tooltip("preview:N", title="text")],
+    )
+    _cut = pd.DataFrame([dict(x=_k + 0.5, label=f"top-{_k} cut-off")])
+    _rule = alt.Chart(_cut).mark_rule(color="#666666", strokeDash=[4, 4]).encode(x="x:Q")
+    _rule_label = alt.Chart(_cut).mark_text(align="left", dx=4, dy=8, color="#666666").encode(
+        x="x:Q", y=alt.value(0), text="label:N"
+    )
+    mo.vstack([
+        mo.md("#### How sure is the retrieval?"),
+        mo.hstack([
+            mo.stat(f"{_cos[0]:.3f}", label="Best match"),
+            mo.stat(f"{_cos[_k - 1]:.3f}" if len(_cos) >= _k else "–", label=f"#{_k}, the last one kept"),
+            mo.stat(f"{_gap:.3f}" if _gap is not None else "–", label="Gap at the cut-off",
+                    caption="big: a clear edge · near 0: #k+1 was as good"),
+            mo.stat(f"{float(pd.Series(_cos).median()):.3f}", label="Median chunk"),
+        ], justify="start"),
+        alt.layer(_line, _dots, _rule, _rule_label).properties(width="container", height=280),
+    ])
+
+
+@app.cell
+def _(TOPK_DOMAIN, TOPK_RANGE, alt, mo, pd, scores_df):
+    # Each axis scaled to 0–1 so they share one vertical range; ranks are flipped
+    # so that "up" is always "better match". Tooltips keep the raw values.
+    _axes = {
+        "cosine": ("Cosine similarity", False),
+        "bm25": ("BM25 score", False),
+        "cosine_rank": ("Embedding rank", True),
+        "bm25_rank": ("BM25 rank", True),
+        "tokens": ("Tokens", False),
+        "page": ("Page", False),
+    }
+    _rows = []
+    for _col, (_name, _flip) in _axes.items():
+        _v = scores_df[_col].astype(float)
+        _span = _v.max() - _v.min()
+        _norm = (_v - _v.min()) / _span if _span else _v * 0 + 0.5
+        if _flip:
+            _norm = 1 - _norm
+        _rows.append(pd.DataFrame(dict(
+            chunk=scores_df["chunk"], top_k=scores_df["top_k"], axis=_name,
+            position=_norm, raw=_v, preview=scores_df["preview"],
+        )))
+    _long = pd.concat(_rows)
+    _long["_order"] = _long["top_k"].map({"neither": 0, "BM25 only": 1, "embedding only": 2, "both": 3})
+    _long = _long.sort_values("_order")
+    _x = alt.X("axis:N", sort=[n for n, _ in _axes.values()], title=None,
+               axis=alt.Axis(labelAngle=0, orient="top", domain=False, ticks=False))
+    _y = alt.Y("position:Q", axis=None, scale=alt.Scale(domain=[0, 1]))
+    _color = alt.Color("top_k:N", scale=alt.Scale(domain=TOPK_DOMAIN, range=TOPK_RANGE),
+                       legend=alt.Legend(title="In the top-k of", orient="top"))
+    _lines = alt.Chart(_long).mark_line(strokeWidth=2).encode(
+        x=_x, y=_y, color=_color, detail="chunk:N",
+        opacity=alt.condition(alt.datum.top_k == "neither", alt.value(0.25), alt.value(0.95)),
+        tooltip=[alt.Tooltip("chunk:Q"), alt.Tooltip("axis:N"), alt.Tooltip("raw:Q", title="value", format=",.3~f"),
+                 alt.Tooltip("top_k:N", title="top-k"), alt.Tooltip("preview:N", title="text")],
+    )
+    _ticks = alt.Chart(pd.DataFrame(dict(axis=[n for n, _ in _axes.values()]))).mark_rule(color="#d9d9d9").encode(x=_x)
+    mo.vstack([
+        mo.md("#### Where embeddings and BM25 disagree"),
+        mo.md("_Top of each axis = higher score or better rank. Hover a line for its values._"),
+        alt.layer(_ticks, _lines).properties(width="container", height=320),
+    ])
+
+
+@app.cell
+def _(mo):
+    mo.md(r"""
+    ## 7 · Generate
 
     The retrieved chunks are pasted into a prompt and a **local LLM** writes the
     answer. Watch:
@@ -950,7 +1189,7 @@ def _(
 @app.cell
 def _(mo):
     mo.md(r"""
-    ## 7 · Experiment log
+    ## 8 · Experiment log
 
     The current run's settings and timings, collected from every stage above.
     A stage you changed but didn't re-run is left out, so a logged row never mixes

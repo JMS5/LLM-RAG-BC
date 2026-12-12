@@ -51,13 +51,14 @@ The notebook goes through the pipeline one stage at a time. Each stage has a men
 3. **Chunking**: fixed size, recursive, or Docling, with the parsed text from pypdf or Docling.
 4. **Embed & index**: NumPy, FAISS, Chroma or BM25.
 5. **Retrieve**: search the index with a question and see the chunks and scores.
-6. **Generate**: answer from the retrieved chunks with a local LLM. There are three backends:
+6. **Explore the embeddings**: see where the question lands among the chunks. A 2-D map (PCA or UMAP) with the question and its top-k, a similarity curve that shows how clear-cut the retrieval is, and parallel coordinates that show where embedding search and BM25 disagree.
+7. **Generate**: answer from the retrieved chunks with a local LLM. There are three backends:
    - **transformers**, in the notebook's own process (small models such as Qwen2.5 0.5B on CPU)
    - **Ollama**, at `localhost:11434`
    - **OpenAI-compatible**: any server that speaks the OpenAI chat API, such as LM Studio (`localhost:1234/v1`), llama-server, vLLM, or Ollama's `/v1`
 
    It reports time to first token, tokens per second and token counts, and shows a thinking model's reasoning apart from its answer.
-7. **Experiment log**: every run is saved to `notebooks/runs.jsonl` (ignored by git) to compare settings.
+8. **Experiment log**: every run is saved to `notebooks/runs.jsonl` (ignored by git) to compare settings.
 
 The building blocks are in `notebooks/raglab.py`. To try another vector store or LLM backend, add a class next to the existing ones and register it in the dict at the end of its section: the notebook builds its menus from those dicts.
 

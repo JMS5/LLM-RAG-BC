@@ -401,6 +401,76 @@ def time_search(store, query: str, qvec, k: int, repeats: int = 20):
 
 
 # ----------------------------------------------------------------------------
+# 4b. Exploring the embeddings
+# ----------------------------------------------------------------------------
+
+PROJECTIONS = {
+    "PCA": "linear: keeps large distances, squashes clusters",
+    "UMAP": "non-linear: shows clusters, distorts distances between them",
+}
+
+
+def project_2d(vectors: np.ndarray, qvec: np.ndarray, method: str = "PCA", seed: int = 0):
+    """Map chunk vectors and the question to 2-D.
+
+    The projection is fitted on the chunks only, then the question is placed in
+    it, as a new point would be. Returns (chunk_xy, question_xy, info), where
+    info says how much of the picture is real (PCA's explained variance).
+    """
+    q = np.asarray(qvec, dtype=np.float32).reshape(1, -1)
+    if method == "PCA":
+        mean = vectors.mean(axis=0, keepdims=True)
+        _, s, vt = np.linalg.svd(vectors - mean, full_matrices=False)
+        axes = vt[:2].T
+        var = s**2 / np.sum(s**2)
+        return (vectors - mean) @ axes, ((q - mean) @ axes)[0], dict(
+            explained=float(var[:2].sum())
+        )
+    if method == "UMAP":
+        import umap  # umap-learn
+
+        reducer = umap.UMAP(
+            n_neighbors=min(15, len(vectors) - 1), metric="cosine", random_state=seed,
+            n_jobs=1,  # a fixed seed runs single-threaded anyway; saying so silences a warning
+        )
+        xy = reducer.fit_transform(vectors)
+        return xy, reducer.transform(q)[0], {}
+    raise ValueError(f"unknown projection: {method}")
+
+
+def score_table(vectors: np.ndarray, qvec: np.ndarray, chunks: list[Chunk], query: str, k: int):
+    """One row per chunk: its cosine similarity to the question, its BM25 score,
+    both ranks (1 = best), and which top-k it made."""
+    import pandas as pd
+    from rank_bm25 import BM25Okapi
+
+    cosine = vectors @ np.asarray(qvec, dtype=np.float32)  # unit vectors: dot == cosine
+    bm25 = BM25Okapi([BM25Store._tokens(c.text) for c in chunks]).get_scores(
+        BM25Store._tokens(query)
+    )
+    df = pd.DataFrame(
+        dict(
+            chunk=range(len(chunks)),
+            page=[c.page for c in chunks],
+            headings=[c.headings for c in chunks],
+            tokens=[c.n_tokens for c in chunks],
+            preview=[c.text[:160].replace("\n", " ") for c in chunks],
+            cosine=cosine.astype(float).round(4),  # float64: no float32 noise in tables
+            bm25=np.round(bm25, 3),
+        )
+    )
+    df["cosine_rank"] = df["cosine"].rank(ascending=False, method="first").astype(int)
+    df["bm25_rank"] = df["bm25"].rank(ascending=False, method="first").astype(int)
+    in_emb, in_bm25 = df["cosine_rank"] <= k, df["bm25_rank"] <= k
+    df["top_k"] = np.select(
+        [in_emb & in_bm25, in_emb, in_bm25],
+        ["both", "embedding only", "BM25 only"],
+        default="neither",
+    )
+    return df
+
+
+# ----------------------------------------------------------------------------
 # 5. Generation (local LLMs)
 # ----------------------------------------------------------------------------
 

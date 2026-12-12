@@ -25,7 +25,7 @@ cd "$(dirname "$0")/.."
 export UV_PROJECT_ENVIRONMENT="${UV_PROJECT_ENVIRONMENT:-$HOME/.venvs/llm-rag-bc}"
 export UV_LINK_MODE=copy
 
-# Start Ollama for section 6 if it's installed in WSL and not already serving.
+# Start Ollama for section 7 (Generate) if it's installed in WSL and not already serving.
 # It keeps running after the notebook stops; end it with `pkill -f "ollama serve"`.
 if command -v ollama >/dev/null && ! curl -fs http://127.0.0.1:11434/api/version >/dev/null; then
     mkdir -p "$HOME/.ollama"
