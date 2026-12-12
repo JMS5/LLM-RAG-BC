@@ -5,3 +5,9 @@ amb_doclin/
 venv/
 __pycache__/
 *.pyc
+# PDFs de exemplo / entrada do criar_db_doclin.py
+base/
+
+# Experimentos salvos pelo notebook rag_lab
+notebooks/runs.jsonl
+notebooks/__marimo__/

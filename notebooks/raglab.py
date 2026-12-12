@@ -1,0 +1,599 @@
+"""Building blocks for the RAG lab notebook (rag_lab.py).
+
+Each section is one swappable stage of a RAG pipeline:
+
+    1. parse    PDF -> text per page            (pypdf | Docling)
+    2. embed    text -> vectors                  (any sentence-transformers model)
+    3. chunk    pages -> chunks                  (fixed | recursive | Docling)
+    4. index    vectors -> searchable store      (NumPy | FAISS | Chroma | BM25)
+    5. generate question + chunks -> answer      (transformers | Ollama)
+
+To try a new option (another vector DB, another LLM backend...), add a class
+next to the existing ones and register it in the dict at the end of its section.
+The notebook builds its menus from those dicts.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+import uuid
+from dataclasses import dataclass, field
+from functools import lru_cache
+from threading import Thread
+from typing import Callable
+
+import numpy as np
+
+
+# ----------------------------------------------------------------------------
+# Shared types
+# ----------------------------------------------------------------------------
+
+
+@dataclass
+class Chunk:
+    text: str  # what gets embedded (may include headings)
+    page: int | None = None  # 1-based page number
+    headings: str = ""  # section path, e.g. "Decisão > Taxa Selic"
+    n_tokens: int = 0  # filled in by count_tokens()
+
+
+@dataclass
+class ParsedDoc:
+    parser: str
+    page_numbers: list[int]  # 1-based
+    pages: list[str]  # text (or Markdown) of each page
+    seconds: float
+    docling_doc: object | None = None  # DoclingDocument, for Docling chunkers
+
+    @property
+    def n_chars(self) -> int:
+        return sum(len(p) for p in self.pages)
+
+
+# ----------------------------------------------------------------------------
+# 1. Parsing
+# ----------------------------------------------------------------------------
+
+PARSERS = {
+    "pypdf": "pypdf: fast, plain text, no layout",
+    "docling": "Docling: layout model, tables, reading order (slow on CPU)",
+}
+
+
+def pdf_page_count(path: str) -> int:
+    from pypdf import PdfReader
+
+    return len(PdfReader(path).pages)
+
+
+@lru_cache(maxsize=8)
+def parse(
+    path: str,
+    parser: str,
+    max_pages: int,
+    do_ocr: bool = False,
+    do_tables: bool = True,
+) -> ParsedDoc:
+    """Parse the first `max_pages` pages. Cached: same arguments, same result."""
+    t0 = time.perf_counter()
+
+    if parser == "pypdf":
+        from pypdf import PdfReader
+
+        reader = PdfReader(path)
+        n = min(len(reader.pages), max_pages)
+        pages = [reader.pages[i].extract_text() or "" for i in range(n)]
+        return ParsedDoc("pypdf", list(range(1, n + 1)), pages, time.perf_counter() - t0)
+
+    if parser == "docling":
+        from docling.datamodel.base_models import InputFormat
+        from docling.datamodel.pipeline_options import PdfPipelineOptions
+        from docling.document_converter import DocumentConverter, PdfFormatOption
+
+        options = PdfPipelineOptions(do_ocr=do_ocr, do_table_structure=do_tables)
+        converter = DocumentConverter(
+            format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=options)}
+        )
+        doc = converter.convert(path, page_range=(1, max_pages)).document
+        page_numbers = sorted(doc.pages.keys())
+        pages = [doc.export_to_markdown(page_no=p) for p in page_numbers]
+        return ParsedDoc("docling", page_numbers, pages, time.perf_counter() - t0, doc)
+
+    raise ValueError(f"Unknown parser: {parser}")
+
+
+# ----------------------------------------------------------------------------
+# 2. Embedding models
+# ----------------------------------------------------------------------------
+
+# Some models are trained with prefixes that tell them which side of the
+# search a text is on. E5 expects "query: ..." and "passage: ...".
+EMBEDDING_MODELS = {
+    "paraphrase-multilingual-MiniLM-L12-v2 (the app's model)": dict(
+        id="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+    ),
+    "all-MiniLM-L6-v2 (English only, fastest)": dict(
+        id="sentence-transformers/all-MiniLM-L6-v2"
+    ),
+    "multilingual-e5-small (multilingual, 512 tokens)": dict(
+        id="intfloat/multilingual-e5-small",
+        query_prefix="query: ",
+        doc_prefix="passage: ",
+    ),
+    "bge-m3 (multilingual, 8k tokens, ~2.3 GB)": dict(id="BAAI/bge-m3"),
+}
+
+
+class Embedder:
+    def __init__(self, model_id: str, query_prefix: str = "", doc_prefix: str = ""):
+        from sentence_transformers import SentenceTransformer
+        from transformers.utils import logging as hf_logging
+
+        hf_logging.set_verbosity_error()  # silence "sequence too long" warnings
+        t0 = time.perf_counter()
+        self.model = SentenceTransformer(model_id, device="cpu")
+        self.load_seconds = time.perf_counter() - t0
+        self.model_id = model_id
+        self.query_prefix = query_prefix
+        self.doc_prefix = doc_prefix
+        self.tokenizer = self.model.tokenizer  # Hugging Face tokenizer
+        self.max_tokens = int(self.model.max_seq_length)  # longer input is cut off
+        get_dim = getattr(self.model, "get_embedding_dimension", None) or getattr(
+            self.model, "get_sentence_embedding_dimension"
+        )
+        self.dim = int(get_dim())
+
+    def count_tokens(self, text: str) -> int:
+        """Tokens the model will see for a document, special tokens included."""
+        return len(self.tokenizer.encode(self.doc_prefix + text))
+
+    def embed_documents(self, texts: list[str], batch_size: int = 32) -> np.ndarray:
+        vectors = self.model.encode(
+            [self.doc_prefix + t for t in texts],
+            batch_size=batch_size,
+            normalize_embeddings=True,  # unit length: dot product == cosine
+            convert_to_numpy=True,
+            show_progress_bar=False,
+        )
+        return vectors.astype(np.float32)
+
+    def embed_query(self, query: str) -> np.ndarray:
+        vector = self.model.encode(
+            self.query_prefix + query,
+            normalize_embeddings=True,
+            convert_to_numpy=True,
+            show_progress_bar=False,
+        )
+        return vector.astype(np.float32)
+
+
+@lru_cache(maxsize=2)
+def load_embedder(model_id: str, query_prefix: str = "", doc_prefix: str = "") -> Embedder:
+    return Embedder(model_id, query_prefix, doc_prefix)
+
+
+# ----------------------------------------------------------------------------
+# 3. Chunking
+# ----------------------------------------------------------------------------
+
+CHUNKERS = {
+    "fixed": "Fixed size (characters): cut every N characters",
+    "recursive_chars": "Recursive (characters): split on paragraphs, then lines, then words",
+    "recursive_tokens": "Recursive (tokens): same, but sizes counted in model tokens",
+    "docling_hierarchical": "Docling hierarchical: one chunk per document element",
+    "docling_hybrid": "Docling hybrid: structure + token limit (what the app uses)",
+}
+DOCLING_ONLY = {"docling_hierarchical", "docling_hybrid"}
+
+
+def chunk_fixed(doc: ParsedDoc, size: int, overlap: int) -> list[Chunk]:
+    step = max(1, size - overlap)
+    chunks = []
+    for page_no, text in zip(doc.page_numbers, doc.pages):
+        text = re.sub(r"\s+", " ", text).strip()
+        for start in range(0, len(text), step):
+            piece = text[start : start + size]
+            if piece.strip():
+                chunks.append(Chunk(piece, page_no))
+            if start + size >= len(text):
+                break
+    return chunks
+
+
+def chunk_recursive_chars(doc: ParsedDoc, size: int, overlap: int) -> list[Chunk]:
+    from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+    splitter = RecursiveCharacterTextSplitter(chunk_size=size, chunk_overlap=overlap)
+    return [
+        Chunk(piece, page_no)
+        for page_no, text in zip(doc.page_numbers, doc.pages)
+        for piece in splitter.split_text(text)
+    ]
+
+
+def chunk_recursive_tokens(
+    doc: ParsedDoc, size: int, overlap: int, tokenizer
+) -> list[Chunk]:
+    from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+    splitter = RecursiveCharacterTextSplitter.from_huggingface_tokenizer(
+        tokenizer, chunk_size=size, chunk_overlap=overlap
+    )
+    return [
+        Chunk(piece, page_no)
+        for page_no, text in zip(doc.page_numbers, doc.pages)
+        for piece in splitter.split_text(text)
+    ]
+
+
+def _docling_chunks(chunker, doc: ParsedDoc, contextualize: bool) -> list[Chunk]:
+    chunks = []
+    for c in chunker.chunk(doc.docling_doc):
+        page = None
+        for item in c.meta.doc_items:
+            if item.prov:
+                page = item.prov[0].page_no
+                break
+        text = chunker.contextualize(c) if contextualize else c.text
+        chunks.append(Chunk(text, page, " > ".join(c.meta.headings or [])))
+    return chunks
+
+
+def chunk_docling_hierarchical(doc: ParsedDoc, contextualize: bool) -> list[Chunk]:
+    from docling.chunking import HierarchicalChunker
+
+    return _docling_chunks(HierarchicalChunker(), doc, contextualize)
+
+
+def chunk_docling_hybrid(
+    doc: ParsedDoc, tokenizer, max_tokens: int, merge_peers: bool, contextualize: bool
+) -> list[Chunk]:
+    from docling.chunking import HybridChunker
+    from docling_core.transforms.chunker.tokenizer.huggingface import (
+        HuggingFaceTokenizer,
+    )
+
+    chunker = HybridChunker(
+        tokenizer=HuggingFaceTokenizer(tokenizer=tokenizer, max_tokens=max_tokens),
+        merge_peers=merge_peers,
+    )
+    return _docling_chunks(chunker, doc, contextualize)
+
+
+def count_tokens(chunks: list[Chunk], embedder: Embedder) -> list[Chunk]:
+    for c in chunks:
+        c.n_tokens = embedder.count_tokens(c.text)
+    return chunks
+
+
+# ----------------------------------------------------------------------------
+# 4. Vector stores and retrievers
+# ----------------------------------------------------------------------------
+# Every store has the same two methods:
+#   build(vectors, chunks)      vectors: (n, dim) float32, unit length
+#   search(query, qvec, k)  ->  [(chunk_index, score), ...] best first
+
+
+class NumpyStore:
+    """Exact search: compare the query with every vector. The baseline."""
+
+    name = "NumPy (exact, brute force)"
+    uses_embeddings = True
+
+    def build(self, vectors, chunks):
+        self.vectors = vectors
+
+    def search(self, query, qvec, k):
+        scores = self.vectors @ qvec  # cosine similarity (vectors are unit length)
+        k = min(k, len(scores))
+        top = np.argpartition(-scores, k - 1)[:k]
+        top = top[np.argsort(-scores[top])]
+        return [(int(i), float(scores[i])) for i in top]
+
+
+class FaissFlatStore:
+    """FAISS exact index. Same results as NumPy, optimized C++."""
+
+    name = "FAISS flat (exact)"
+    uses_embeddings = True
+
+    def build(self, vectors, chunks):
+        import faiss
+
+        self.index = faiss.IndexFlatIP(vectors.shape[1])
+        self.index.add(vectors)
+
+    def search(self, query, qvec, k):
+        scores, ids = self.index.search(qvec[None, :], k)
+        return [(int(i), float(s)) for i, s in zip(ids[0], scores[0]) if i >= 0]
+
+
+class FaissHNSWStore:
+    """FAISS HNSW graph: approximate nearest neighbors. Fast at scale, may miss some."""
+
+    name = "FAISS HNSW (approximate)"
+    uses_embeddings = True
+
+    def __init__(self, m: int = 16, ef_search: int = 16):
+        self.m, self.ef_search = m, ef_search
+
+    def build(self, vectors, chunks):
+        import faiss
+
+        self.index = faiss.IndexHNSWFlat(vectors.shape[1], self.m, faiss.METRIC_INNER_PRODUCT)
+        self.index.add(vectors)
+        self.index.hnsw.efSearch = self.ef_search
+
+    def search(self, query, qvec, k):
+        scores, ids = self.index.search(qvec[None, :], k)
+        return [(int(i), float(s)) for i, s in zip(ids[0], scores[0]) if i >= 0]
+
+
+class ChromaStore:
+    """ChromaDB in memory (HNSW inside), the vector DB the Streamlit app uses."""
+
+    name = "Chroma (in memory, HNSW)"
+    uses_embeddings = True
+
+    def build(self, vectors, chunks):
+        import chromadb
+
+        self.client = chromadb.EphemeralClient()
+        self.collection = self.client.create_collection(
+            name=f"lab-{uuid.uuid4().hex[:8]}",
+            configuration={"hnsw": {"space": "cosine"}},
+        )
+        batch = 1000
+        for start in range(0, len(vectors), batch):
+            part = vectors[start : start + batch]
+            self.collection.add(
+                ids=[str(i) for i in range(start, start + len(part))],
+                embeddings=part.tolist(),
+            )
+
+    def search(self, query, qvec, k):
+        res = self.collection.query(query_embeddings=[qvec.tolist()], n_results=k)
+        # Chroma returns cosine *distance* (1 - similarity)
+        return [(int(i), 1.0 - float(d)) for i, d in zip(res["ids"][0], res["distances"][0])]
+
+
+class BM25Store:
+    """Keyword search (BM25), no embeddings. The classic lexical baseline."""
+
+    name = "BM25 (keywords, no embeddings)"
+    uses_embeddings = False
+
+    @staticmethod
+    def _tokens(text):
+        return re.findall(r"\w+", text.lower())
+
+    def build(self, vectors, chunks):
+        from rank_bm25 import BM25Okapi
+
+        self.bm25 = BM25Okapi([self._tokens(c.text) for c in chunks])
+
+    def search(self, query, qvec, k):
+        scores = self.bm25.get_scores(self._tokens(query))
+        top = np.argsort(-scores)[:k]
+        return [(int(i), float(scores[i])) for i in top]
+
+
+STORES = {
+    "numpy": NumpyStore,
+    "faiss_flat": FaissFlatStore,
+    "faiss_hnsw": FaissHNSWStore,
+    "chroma": ChromaStore,
+    "bm25": BM25Store,
+}
+
+
+def time_search(store, query: str, qvec, k: int, repeats: int = 20):
+    """Run a search `repeats` times; return (results, median latency in ms)."""
+    times = []
+    for _ in range(repeats):
+        t0 = time.perf_counter()
+        results = store.search(query, qvec, k)
+        times.append(time.perf_counter() - t0)
+    return results, 1000 * float(np.median(times))
+
+
+# ----------------------------------------------------------------------------
+# 5. Generation (local LLMs)
+# ----------------------------------------------------------------------------
+
+DEFAULT_PROMPT = """Answer the question using only the context below.
+If the answer is not in the context, say that you don't know.
+Answer in the same language as the question, and cite pages like [p. 3].
+
+Context:
+{context}
+
+Question: {question}"""
+
+
+def build_prompt(template: str, question: str, chunks: list[Chunk]) -> str:
+    context = "\n\n".join(f"[p. {c.page}] {c.text}" for c in chunks)
+    return template.format(context=context, question=question)
+
+
+HF_LLMS = {
+    "Qwen2.5 0.5B Instruct (~1 GB, multilingual)": "Qwen/Qwen2.5-0.5B-Instruct",
+    "Qwen2.5 1.5B Instruct (~3 GB, multilingual)": "Qwen/Qwen2.5-1.5B-Instruct",
+    "SmolLM2 1.7B Instruct (~3.4 GB, English)": "HuggingFaceTB/SmolLM2-1.7B-Instruct",
+}
+
+
+@dataclass
+class Generation:
+    text: str
+    stats: dict = field(default_factory=dict)
+
+
+class HFGenerator:
+    """Runs a model in this Python process with Hugging Face transformers (CPU)."""
+
+    def __init__(self, model_id: str, precision: str = "float32"):
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        t0 = time.perf_counter()
+        self.tokenizer = AutoTokenizer.from_pretrained(model_id)
+        self.model = AutoModelForCausalLM.from_pretrained(
+            model_id, dtype=getattr(torch, precision)
+        )
+        self.model.eval()
+        self.load_seconds = time.perf_counter() - t0
+        self.model_id = model_id
+
+    def generate(
+        self,
+        prompt: str,
+        max_new_tokens: int = 256,
+        temperature: float = 0.0,
+        on_text: Callable[[str], None] | None = None,
+    ) -> Generation:
+        from transformers import TextIteratorStreamer
+
+        inputs = self.tokenizer.apply_chat_template(
+            [{"role": "user", "content": prompt}],
+            add_generation_prompt=True,
+            return_tensors="pt",
+            return_dict=True,
+        )
+        n_prompt = int(inputs["input_ids"].shape[1])
+        streamer = TextIteratorStreamer(
+            self.tokenizer, skip_prompt=True, skip_special_tokens=True
+        )
+        kwargs = dict(**inputs, max_new_tokens=max_new_tokens, streamer=streamer)
+        if temperature > 0:
+            kwargs.update(do_sample=True, temperature=temperature)
+        else:
+            kwargs.update(do_sample=False)
+
+        t0 = time.perf_counter()
+        thread = Thread(target=self.model.generate, kwargs=kwargs)
+        thread.start()
+        first, text = None, ""
+        for piece in streamer:
+            if first is None and piece:
+                first = time.perf_counter()
+            text += piece
+            if on_text:
+                on_text(text)
+        thread.join()
+        end = time.perf_counter()
+
+        n_gen = len(self.tokenizer.encode(text, add_special_tokens=False))
+        decode_s = end - (first or end)
+        return Generation(
+            text,
+            dict(
+                prompt_tokens=n_prompt,
+                generated_tokens=n_gen,
+                time_to_first_token_s=round((first or end) - t0, 2),
+                total_s=round(end - t0, 2),
+                tokens_per_s=round(n_gen / decode_s, 1) if decode_s > 0 else None,
+            ),
+        )
+
+
+@lru_cache(maxsize=1)  # one LLM in memory at a time
+def load_hf_generator(model_id: str, precision: str = "float32") -> HFGenerator:
+    return HFGenerator(model_id, precision)
+
+
+def ollama_models(host: str) -> list[str]:
+    """Models installed in a running Ollama server, or [] if it isn't reachable."""
+    import httpx
+
+    try:
+        r = httpx.get(f"{host.rstrip('/')}/api/tags", timeout=2)
+        r.raise_for_status()
+        return sorted(m["name"] for m in r.json().get("models", []))
+    except Exception:
+        return []
+
+
+class OllamaGenerator:
+    """Talks to an Ollama server (it runs the model in its own process)."""
+
+    def __init__(self, host: str, model: str):
+        self.host, self.model_id = host.rstrip("/"), model
+
+    def generate(self, prompt, max_new_tokens=256, temperature=0.0, on_text=None):
+        import httpx
+
+        body = dict(
+            model=self.model_id,
+            messages=[{"role": "user", "content": prompt}],
+            stream=True,
+            options=dict(temperature=temperature, num_predict=max_new_tokens),
+        )
+        t0 = time.perf_counter()
+        first, text, final = None, "", {}
+        with httpx.stream("POST", f"{self.host}/api/chat", json=body, timeout=600) as r:
+            r.raise_for_status()
+            for line in r.iter_lines():
+                if not line:
+                    continue
+                msg = json.loads(line)
+                piece = msg.get("message", {}).get("content", "")
+                if piece and first is None:
+                    first = time.perf_counter()
+                text += piece
+                if on_text and piece:
+                    on_text(text)
+                if msg.get("done"):
+                    final = msg
+        end = time.perf_counter()
+        ns = 1e9
+        eval_s = final.get("eval_duration", 0) / ns
+        return Generation(
+            text,
+            dict(
+                prompt_tokens=final.get("prompt_eval_count"),
+                generated_tokens=final.get("eval_count"),
+                time_to_first_token_s=round((first or end) - t0, 2),
+                total_s=round(end - t0, 2),
+                tokens_per_s=round(final.get("eval_count", 0) / eval_s, 1) if eval_s else None,
+                model_load_s=round(final.get("load_duration", 0) / ns, 2),
+            ),
+        )
+
+
+# ----------------------------------------------------------------------------
+# Experiment log helpers
+# ----------------------------------------------------------------------------
+
+STAGES = ["parse", "embedder", "chunk", "index", "retrieve", "generate"]
+DEPENDS_ON = {
+    "parse": [],
+    "embedder": [],
+    "chunk": ["parse", "embedder"],
+    "index": ["chunk"],
+    "retrieve": ["index"],
+    "generate": ["retrieve"],
+}
+
+
+def _dependents(stage: str) -> set[str]:
+    found = set()
+    for s, deps in DEPENDS_ON.items():
+        if stage in deps:
+            found |= {s} | _dependents(s)
+    return found
+
+
+def update_stage(metrics: dict, stage: str, values: dict) -> dict:
+    """Record a stage's metrics and drop the stages built on it, which are now stale."""
+    stale = _dependents(stage)
+    new = {s: v for s, v in metrics.items() if s not in stale}
+    new[stage] = values
+    return new
+
+
+def flatten(metrics: dict) -> dict:
+    return {f"{s}.{k}": v for s in STAGES for k, v in metrics.get(s, {}).items()}
