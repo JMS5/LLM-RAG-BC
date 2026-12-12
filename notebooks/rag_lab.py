@@ -735,9 +735,11 @@ def _(mo):
       first. A cliff after the top few means a clear answer. A flat curve means
       many chunks look equally relevant: the question is vague, or the answer
       isn't in the document.
-    - **Parallel coordinates**: one line per chunk across its embedding and BM25
-      scores and ranks. Lines that cross between the two scores are where
-      keyword and semantic search disagree.
+    - **Parallel coordinates** (wigglystuff's HiPlot widget): one line per chunk
+      across its embedding and BM25 scores and ranks. Lines that cross between
+      the two scores are where keyword and semantic search disagree.
+    - **Beyond two dimensions**: the same projection with 3–12 components, one
+      axis each, and the question as its own line.
 
     The top-k here is the **exact** embedding top-k (as NumPy finds it), next to
     the BM25 top-k, so the two methods can be compared whatever store section 5
@@ -762,12 +764,12 @@ def _(mo, rl):
 
 
 @app.cell
-def _(mo, projection, query_vector, rl, time, vectors):
+def _(mo, project_cached, projection, query_vector, time, vectors):
     _t0 = time.perf_counter()
     try:
         with mo.status.spinner(title=f"Projecting {len(vectors)} vectors with {projection.value}…"):
-            chunk_xy, question_xy, projection_info = rl.project_2d(
-                vectors, query_vector, projection.value
+            chunk_xy, question_xy, projection_info = project_cached(
+                vectors, query_vector, projection.value, 2
             )
     except ImportError:
         mo.stop(True, mo.callout(mo.md("UMAP needs `umap-learn`: run `uv sync --group notebook`."), kind="warn"))
@@ -783,13 +785,17 @@ def _(chunk_xy, chunks, query, query_vector, rl, top_k, vectors):
 
 
 @app.cell
-def _():
+def _(mo, rl):
+    # Projections are cached: switching PCA/UMAP or the component count back
+    # and forth doesn't refit.
+    project_cached = mo.cache(rl.project)
+
     # Colours: the first three categorical slots (the most a scatter can use and
     # stay colour-blind safe), grey for chunks in neither top-k.
     TOPK_DOMAIN = ["both", "embedding only", "BM25 only", "neither"]
     TOPK_RANGE = ["#00b894", "#257de0", "#f47230", "#c4c4c4"]
     INK = "#191919"
-    return INK, TOPK_DOMAIN, TOPK_RANGE
+    return INK, TOPK_DOMAIN, TOPK_RANGE, project_cached
 
 
 @app.cell
@@ -849,7 +855,7 @@ def _(
         x="x:Q", y="y:Q", text="label:N"
     )
     _note = (
-        f"PCA keeps {100 * projection_info['explained']:.0f}% of the variance in these 2 axes."
+        f"PCA keeps {projection_info['explained'].sum():.0%} of the variance in these 2 axes."
         if "explained" in projection_info else "UMAP axes have no units: read clusters, not distances."
     )
     embedding_map = mo.ui.altair_chart(
@@ -912,48 +918,129 @@ def _(TOPK_DOMAIN, TOPK_RANGE, alt, mo, pd, scores_df, top_k):
 
 
 @app.cell
-def _(TOPK_DOMAIN, TOPK_RANGE, alt, mo, pd, scores_df):
-    # Each axis scaled to 0–1 so they share one vertical range; ranks are flipped
-    # so that "up" is always "better match". Tooltips keep the raw values.
-    _axes = {
-        "cosine": ("Cosine similarity", False),
-        "bm25": ("BM25 score", False),
-        "cosine_rank": ("Embedding rank", True),
-        "bm25_rank": ("BM25 rank", True),
-        "tokens": ("Tokens", False),
-        "page": ("Page", False),
+def _(TOPK_DOMAIN, TOPK_RANGE, mo, scores_df):
+    from wigglystuff import ParallelCoordinates
+
+    _cols = {
+        "cosine": "cosine", "bm25": "BM25", "cosine_rank": "embedding rank",
+        "bm25_rank": "BM25 rank", "tokens": "tokens", "page": "page", "top_k": "top-k",
     }
-    _rows = []
-    for _col, (_name, _flip) in _axes.items():
-        _v = scores_df[_col].astype(float)
-        _span = _v.max() - _v.min()
-        _norm = (_v - _v.min()) / _span if _span else _v * 0 + 0.5
-        if _flip:
-            _norm = 1 - _norm
-        _rows.append(pd.DataFrame(dict(
-            chunk=scores_df["chunk"], top_k=scores_df["top_k"], axis=_name,
-            position=_norm, raw=_v, preview=scores_df["preview"],
-        )))
-    _long = pd.concat(_rows)
-    _long["_order"] = _long["top_k"].map({"neither": 0, "BM25 only": 1, "embedding only": 2, "both": 3})
-    _long = _long.sort_values("_order")
-    _x = alt.X("axis:N", sort=[n for n, _ in _axes.values()], title=None,
-               axis=alt.Axis(labelAngle=0, orient="top", domain=False, ticks=False))
-    _y = alt.Y("position:Q", axis=None, scale=alt.Scale(domain=[0, 1]))
-    _color = alt.Color("top_k:N", scale=alt.Scale(domain=TOPK_DOMAIN, range=TOPK_RANGE),
-                       legend=alt.Legend(title="In the top-k of", orient="top"))
-    _lines = alt.Chart(_long).mark_line(strokeWidth=2).encode(
-        x=_x, y=_y, color=_color, detail="chunk:N",
-        opacity=alt.condition(alt.datum.top_k == "neither", alt.value(0.25), alt.value(0.95)),
-        tooltip=[alt.Tooltip("chunk:Q"), alt.Tooltip("axis:N"), alt.Tooltip("raw:Q", title="value", format=",.3~f"),
-                 alt.Tooltip("top_k:N", title="top-k"), alt.Tooltip("preview:N", title="text")],
-    )
-    _ticks = alt.Chart(pd.DataFrame(dict(axis=[n for n, _ in _axes.values()]))).mark_rule(color="#d9d9d9").encode(x=_x)
+    score_coords = mo.ui.anywidget(ParallelCoordinates(
+        # HiPlot draws the columns right to left: reverse them to read left to right.
+        scores_df[list(_cols)[::-1]].rename(columns=_cols),
+        color_by="top-k", color_map=dict(zip(TOPK_DOMAIN, TOPK_RANGE)), height=380,
+    ))
     mo.vstack([
         mo.md("#### Where embeddings and BM25 disagree"),
-        mo.md("_Top of each axis = higher score or better rank. Hover a line for its values._"),
-        alt.layer(_ticks, _lines).properties(width="container", height=320),
+        mo.md(
+            "_One line per chunk; rank 1 is the best match and `uid` is the chunk "
+            "number. Drag along an axis to brush (drag again to add another axis), "
+            "drag an axis title to reorder, **Keep** or **Exclude** to filter. "
+            "The brushed chunks are listed below._"
+        ),
+        score_coords,
     ])
+    return ParallelCoordinates, score_coords
+
+
+@app.cell
+def _(mo):
+    def filtered_table(widget, df, what):
+        """The chunks a ParallelCoordinates widget shows: the brushed lines, or
+        else the ones Keep/Exclude left. Nothing when every chunk is in."""
+        _w = widget.widget
+        _idx = [i for i in (_w.selected_indices or _w.filtered_indices) if i < len(df)]
+        mo.stop(not _idx or len(_idx) == len(df))
+        return mo.ui.table(
+            df.iloc[_idx][["chunk", "page", "top_k", "cosine", "cosine_rank", "bm25_rank", "preview"]]
+            .sort_values("cosine_rank").reset_index(drop=True),
+            selection=None, label=f"{len(_idx)} {what} brushed or kept",
+        )
+
+    return (filtered_table,)
+
+
+@app.cell
+def _(filtered_table, score_coords, scores_df):
+    filtered_table(score_coords, scores_df, "chunks")
+
+
+@app.cell
+def _(mo):
+    mo.md(r"""
+    #### Beyond two dimensions
+
+    The map above keeps two components. Here the same projection keeps more, one
+    axis each, with the question drawn as a black line. Chunks whose lines follow
+    the question's on every axis are close to it in the reduced space. With
+    **PCA** each axis shows its share of the variance: the first few carry the
+    most, and the rest add detail the 2-D map drops. **UMAP** axes have no order
+    or meaning of their own; only the grouping matters. Brush an axis to list its
+    chunks.
+    """)
+
+
+@app.cell
+def _(mo):
+    n_components = mo.ui.slider(3, 12, value=6, label="Components", show_value=True)
+    n_components
+    return (n_components,)
+
+
+@app.cell
+def _(mo, n_components, project_cached, projection, query_vector, vectors):
+    with mo.status.spinner(
+        title=f"Projecting to {n_components.value} components with {projection.value}…"
+    ):
+        components, question_components, components_info = project_cached(
+            vectors, query_vector, projection.value, n_components.value
+        )
+    return components, components_info, question_components
+
+
+@app.cell
+def _(
+    INK,
+    ParallelCoordinates,
+    TOPK_DOMAIN,
+    TOPK_RANGE,
+    components,
+    components_info,
+    mo,
+    pd,
+    projection,
+    question_components,
+    scores_df,
+):
+    _prefix = "PC" if projection.value == "PCA" else "UMAP "
+    _explained = components_info.get("explained")
+    _names = [
+        f"{_prefix}{i + 1}" + (f" ({_explained[i]:.0%})" if _explained is not None else "")
+        for i in range(components.shape[1])
+    ]
+    _df = pd.DataFrame(components, columns=_names)
+    _df["top-k"] = scores_df["top_k"].values
+    _q = pd.DataFrame([question_components], columns=_names)
+    _q["top-k"] = "question"
+    component_coords = mo.ui.anywidget(ParallelCoordinates(
+        # The question is the last row (its uid is the chunk count). HiPlot draws
+        # columns right to left: reverse them to read left to right.
+        pd.concat([_df, _q], ignore_index=True).iloc[:, ::-1],
+        color_by="top-k",
+        color_map={**dict(zip(TOPK_DOMAIN, TOPK_RANGE)), "question": INK},
+        height=380,
+    ))
+    _note = (
+        f"These {len(_names)} components keep {_explained.sum():.0%} of the variance."
+        if _explained is not None else "UMAP axes are unordered; compare shapes, not values."
+    )
+    mo.vstack([component_coords, mo.md(f"_{_note}_")])
+    return (component_coords,)
+
+
+@app.cell
+def _(component_coords, filtered_table, scores_df):
+    filtered_table(component_coords, scores_df, "chunks")
 
 
 @app.cell

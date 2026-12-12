@@ -17,6 +17,8 @@ uv sync --group build      # + Docling, to rebuild the database
 uv sync --group notebook   # + everything the RAG lab needs
 ```
 
+On Windows with Smart App Control on, psygnal (used by wigglystuff's widgets) is built from source as pure Python: its compiled DLLs get blocked. `pyproject.toml` sets this (`no-binary-package`), so `uv sync` handles it.
+
 `requirements.txt` is kept for Streamlit Cloud.
 
 ## The Streamlit app
@@ -51,7 +53,7 @@ The notebook goes through the pipeline one stage at a time. Each stage has a men
 3. **Chunking**: fixed size, recursive, or Docling, with the parsed text from pypdf or Docling.
 4. **Embed & index**: NumPy, FAISS, Chroma or BM25.
 5. **Retrieve**: search the index with a question and see the chunks and scores.
-6. **Explore the embeddings**: see where the question lands among the chunks. A 2-D map (PCA or UMAP) with the question and its top-k, a similarity curve that shows how clear-cut the retrieval is, and parallel coordinates that show where embedding search and BM25 disagree.
+6. **Explore the embeddings**: see where the question lands among the chunks. A 2-D map (PCA or UMAP) with the question and its top-k, a similarity curve that shows how clear-cut the retrieval is, and two brushable parallel-coordinates charts ([wigglystuff](https://github.com/koaning/wigglystuff)'s HiPlot widget): one shows where embedding search and BM25 disagree, the other the same projection with 3–12 components and the question as its own line.
 7. **Generate**: answer from the retrieved chunks with a local LLM. There are three backends:
    - **transformers**, in the notebook's own process (small models such as Qwen2.5 0.5B on CPU)
    - **Ollama**, at `localhost:11434`

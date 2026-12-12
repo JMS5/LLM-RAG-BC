@@ -410,32 +410,42 @@ PROJECTIONS = {
 }
 
 
-def project_2d(vectors: np.ndarray, qvec: np.ndarray, method: str = "PCA", seed: int = 0):
-    """Map chunk vectors and the question to 2-D.
+def project(vectors: np.ndarray, qvec: np.ndarray, method: str = "PCA", n_components: int = 2, seed: int = 0):
+    """Map chunk vectors and the question to `n_components` dimensions.
 
     The projection is fitted on the chunks only, then the question is placed in
-    it, as a new point would be. Returns (chunk_xy, question_xy, info), where
-    info says how much of the picture is real (PCA's explained variance).
+    it, as a new point would be. Returns (chunk_coords, question_coords, info),
+    where info["explained"] is PCA's share of variance per component.
     """
     q = np.asarray(qvec, dtype=np.float32).reshape(1, -1)
+    n_components = min(n_components, len(vectors) - 1)
     if method == "PCA":
         mean = vectors.mean(axis=0, keepdims=True)
         _, s, vt = np.linalg.svd(vectors - mean, full_matrices=False)
-        axes = vt[:2].T
+        axes = vt[:n_components].T
         var = s**2 / np.sum(s**2)
         return (vectors - mean) @ axes, ((q - mean) @ axes)[0], dict(
-            explained=float(var[:2].sum())
+            explained=var[:n_components].astype(float)
         )
     if method == "UMAP":
         import umap  # umap-learn
 
         reducer = umap.UMAP(
-            n_neighbors=min(15, len(vectors) - 1), metric="cosine", random_state=seed,
+            n_components=n_components, n_neighbors=min(15, len(vectors) - 1),
+            metric="cosine", random_state=seed,
             n_jobs=1,  # a fixed seed runs single-threaded anyway; saying so silences a warning
         )
-        xy = reducer.fit_transform(vectors)
-        return xy, reducer.transform(q)[0], {}
+        coords = reducer.fit_transform(vectors)
+        return coords, reducer.transform(q)[0], {}
     raise ValueError(f"unknown projection: {method}")
+
+
+def project_2d(vectors: np.ndarray, qvec: np.ndarray, method: str = "PCA", seed: int = 0):
+    """`project` to 2-D; info["explained"] is the total share PCA keeps."""
+    xy, qxy, info = project(vectors, qvec, method, 2, seed)
+    if "explained" in info:
+        info = dict(explained=float(info["explained"].sum()))
+    return xy, qxy, info
 
 
 def score_table(vectors: np.ndarray, qvec: np.ndarray, chunks: list[Chunk], query: str, k: int):
