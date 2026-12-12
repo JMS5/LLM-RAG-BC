@@ -795,12 +795,16 @@ def _(mo, rl):
     TOPK_DOMAIN = ["both", "embedding only", "BM25 only", "neither"]
     TOPK_RANGE = ["#00b894", "#257de0", "#f47230", "#c4c4c4"]
     INK = "#191919"
-    return INK, TOPK_DOMAIN, TOPK_RANGE, project_cached
+    # The question: a deep magenta, far from all three top-k colours (also for
+    # colour-blind readers) and from the black axes, so its one line stands out.
+    QUESTION = "#c4007a"
+    return INK, QUESTION, TOPK_DOMAIN, TOPK_RANGE, project_cached
 
 
 @app.cell
 def _(
     INK,
+    QUESTION,
     TOPK_DOMAIN,
     TOPK_RANGE,
     alt,
@@ -850,7 +854,7 @@ def _(
         .add_params(_brush)
     )
     _question = pd.DataFrame([dict(x=_qx, y=_qy, label="question")])
-    _qmark = alt.Chart(_question).mark_point(shape="cross", size=260, filled=True, color=INK).encode(x="x:Q", y="y:Q")
+    _qmark = alt.Chart(_question).mark_point(shape="cross", size=260, filled=True, color=QUESTION).encode(x="x:Q", y="y:Q")
     _qlabel = alt.Chart(_question).mark_text(dx=10, dy=-10, align="left", color=INK, fontWeight="bold").encode(
         x="x:Q", y="y:Q", text="label:N"
     )
@@ -971,7 +975,7 @@ def _(mo):
     #### Beyond two dimensions
 
     The map above keeps two components. Here the same projection keeps more, one
-    axis each, with the question drawn as a black line. Chunks whose lines follow
+    axis each, with the question drawn as a magenta line. Chunks whose lines follow
     the question's on every axis are close to it in the reduced space. With
     **PCA** each axis shows its share of the variance: the first few carry the
     most, and the rest add detail the 2-D map drops. **UMAP** axes have no order
@@ -1000,8 +1004,8 @@ def _(mo, n_components, project_cached, projection, query_vector, vectors):
 
 @app.cell
 def _(
-    INK,
     ParallelCoordinates,
+    QUESTION,
     TOPK_DOMAIN,
     TOPK_RANGE,
     components,
@@ -1027,7 +1031,7 @@ def _(
         # columns right to left: reverse them to read left to right.
         pd.concat([_df, _q], ignore_index=True).iloc[:, ::-1],
         color_by="top-k",
-        color_map={**dict(zip(TOPK_DOMAIN, TOPK_RANGE)), "question": INK},
+        color_map={**dict(zip(TOPK_DOMAIN, TOPK_RANGE)), "question": QUESTION},
         height=380,
     ))
     _note = (
