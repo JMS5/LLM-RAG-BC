@@ -98,6 +98,21 @@ def _(mo, upload):
 
 
 @app.cell
+def _(mo, pdf_select):
+    # The original PDF, to compare against what each parser extracts below.
+    mo.stop(pdf_select.value is None)
+    from pathlib import Path as _Path
+
+    _path = _Path(pdf_select.value)
+    mo.vstack(
+        [
+            mo.md(f"**{_path.name}** · {_path.stat().st_size / 1e6:.1f} MB"),
+            mo.pdf(src=_path, width="100%", height="70vh"),
+        ]
+    )
+
+
+@app.cell
 def _(mo, pdf_select, rl):
     mo.stop(pdf_select.value is None, mo.md("Add a PDF to `base/` first."))
     n_pages_total = rl.pdf_page_count(pdf_select.value)
