@@ -741,8 +741,13 @@ def _(mo):
       first use (0.5B ≈ 1 GB).
     - **Ollama** talks to an Ollama server. From WSL, an Ollama running on Windows
       is reachable only if it listens beyond localhost (`OLLAMA_HOST=0.0.0.0`, then
-      use the Windows IP) or if WSL uses mirrored networking. You can also install
-      Ollama inside WSL.
+      use the Windows IP) or if WSL uses mirrored networking. With Ollama installed
+      inside WSL, `run_lab_wsl.sh` starts it for you on `localhost:11434`.
+    - **OpenAI-compatible** talks to any server with OpenAI's chat API: LM Studio
+      (start its server, default `localhost:1234/v1`), llama.cpp's `llama-server`,
+      vLLM, or Ollama's own `/v1`. Some servers load a model on its first request,
+      so run twice and compare the second. Models that *think* first (Qwen3…) show
+      their reasoning apart, and the timings split thinking from answering.
 
     Edit the prompt to see how instructions change the answer. Keep `{context}`
     and `{question}` in it.
@@ -751,29 +756,57 @@ def _(mo):
 
 @app.cell
 def _(mo):
+    BACKEND_URLS = {
+        "transformers (in this process)": None,
+        "Ollama": "http://localhost:11434",
+        "OpenAI-compatible": "http://localhost:1234/v1",
+    }
     backend = mo.ui.radio(
-        options=["transformers (in this process)", "Ollama"],
-        value="transformers (in this process)", label="Backend", inline=True,
+        options=list(BACKEND_URLS), value="transformers (in this process)",
+        label="Backend", inline=True,
     )
-    ollama_host = mo.ui.text(value="http://localhost:11434", label="Ollama URL")
-    mo.hstack([backend, ollama_host], justify="start")
-    return backend, ollama_host
+    return BACKEND_URLS, backend
 
 
 @app.cell
-def _(backend, mo, ollama_host, rl):
+def _(BACKEND_URLS, backend, mo):
+    # Recreated when the backend changes, so it starts from that backend's default.
+    server_url = mo.ui.text(
+        value=BACKEND_URLS[backend.value] or "", label="Server URL",
+        disabled=BACKEND_URLS[backend.value] is None,
+    )
+    mo.hstack([backend, server_url], justify="start")
+    return (server_url,)
+
+
+@app.cell
+def _(backend, mo, rl, server_url):
     _note = None
     if backend.value == "Ollama":
-        _models = rl.ollama_models(ollama_host.value)
+        _models = rl.ollama_models(server_url.value)
         llm_select = mo.ui.dropdown(
             options=_models, value=_models[0] if _models else None, label="Ollama model"
         )
         if not _models:
             _note = mo.callout(
                 mo.md(
-                    f"No Ollama server answered at `{ollama_host.value}`, or it has no models. "
+                    f"No Ollama server answered at `{server_url.value}`, or it has no models. "
                     "Install Ollama, run `ollama pull qwen2.5:1.5b`, then change the URL "
                     "or re-select the backend to refresh."
+                ),
+                kind="warn",
+            )
+    elif backend.value == "OpenAI-compatible":
+        _models = rl.openai_models(server_url.value)
+        llm_select = mo.ui.dropdown(
+            options=_models, value=_models[0] if _models else None, label="Server model"
+        )
+        if not _models:
+            _note = mo.callout(
+                mo.md(
+                    f"No server answered at `{server_url.value}/models`. Start your app's "
+                    "local server (in LM Studio: the Developer tab, or `lms server start`), "
+                    "check the URL ends in `/v1`, then re-select the backend to refresh."
                 ),
                 kind="warn",
             )
@@ -815,12 +848,12 @@ def _(
     llm_select,
     max_new_tokens,
     mo,
-    ollama_host,
     precision,
     prompt_template,
     query,
     retrieved,
     rl,
+    server_url,
     set_metrics,
     temperature,
 ):
@@ -832,46 +865,62 @@ def _(
         mo.stop(True, mo.callout(f"The prompt template has a problem: {_e!r}. Keep `{{context}}` and `{{question}}`.", kind="danger"))
 
     _load_s = None
+    _in_process = backend.value.startswith("transformers")
     if backend.value == "Ollama":
-        _gen = rl.OllamaGenerator(ollama_host.value, llm_select.value)
+        _gen = rl.OllamaGenerator(server_url.value, llm_select.value)
+    elif backend.value == "OpenAI-compatible":
+        _gen = rl.OpenAICompatGenerator(server_url.value, llm_select.value)
     else:
         with mo.status.spinner(title=f"Loading {llm_select.value}…", subtitle="Downloads on first use."):
             _gen = rl.load_hf_generator(llm_select.value, precision.value)
         _load_s = round(_gen.load_seconds, 1)
 
     mo.output.replace(mo.md("_Thinking…_"))
-    _result = _gen.generate(
-        prompt, max_new_tokens.value, temperature.value,
-        on_text=lambda t: mo.output.replace(mo.callout(mo.md(t), kind="info")),
-    )
+    try:
+        _result = _gen.generate(
+            prompt, max_new_tokens.value, temperature.value,
+            on_text=lambda t: mo.output.replace(mo.callout(mo.md(t), kind="info")),
+        )
+    except Exception as _e:
+        if _in_process:
+            raise
+        mo.stop(True, mo.callout(f"The server at `{server_url.value}` failed: {_e}", kind="danger"))
 
     set_metrics(
         lambda m: rl.update_stage(
             m,
             "generate",
             dict(
-                backend="ollama" if backend.value == "Ollama" else "transformers",
+                backend={"Ollama": "ollama", "OpenAI-compatible": "openai-compatible"}.get(
+                    backend.value, "transformers"
+                ),
+                server=None if _in_process else server_url.value,
                 model=llm_select.value,
-                precision=precision.value if backend.value != "Ollama" else None,
+                precision=precision.value if _in_process else None,
                 temperature=temperature.value,
                 model_load_s=_load_s,
-                **_result.stats,
-            ),
+            )
+            # Ollama reports its own model_load_s, which replaces the None above.
+            | _result.stats,
         )
     )
+    _s = _result.stats
+    _stats = [
+        mo.stat(f"{_s['time_to_first_token_s']} s", label="Time to first token",
+                caption=f"{_s['thinking_s']} s of it thinking" if "thinking_s" in _s else None),
+        mo.stat(_s["tokens_per_s"] or "–", label="Tokens / second",
+                caption="thinking included" if _result.reasoning else None),
+        mo.stat(_s["prompt_tokens"] or "–", label="Prompt tokens"),
+        mo.stat(f"{_s['total_s']} s", label="Total"),
+    ]
+    _details = {"Prompt sent to the model": mo.plain_text(prompt)}
+    if _result.reasoning:
+        _details = {"The model's thinking": mo.plain_text(_result.reasoning)} | _details
     mo.vstack(
         [
             mo.callout(mo.md(_result.text or "_(empty answer)_"), kind="info"),
-            mo.hstack(
-                [
-                    mo.stat(f"{_result.stats['time_to_first_token_s']} s", label="Time to first token"),
-                    mo.stat(_result.stats["tokens_per_s"] or "–", label="Tokens / second"),
-                    mo.stat(_result.stats["prompt_tokens"] or "–", label="Prompt tokens"),
-                    mo.stat(f"{_result.stats['total_s']} s", label="Total"),
-                ],
-                justify="start",
-            ),
-            mo.accordion({"Prompt sent to the model": mo.plain_text(prompt)}),
+            mo.hstack(_stats, justify="start"),
+            mo.accordion(_details),
         ]
     )
 

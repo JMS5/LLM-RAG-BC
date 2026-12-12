@@ -6,7 +6,7 @@ Each section is one swappable stage of a RAG pipeline:
     2. embed    text -> vectors                  (any sentence-transformers model)
     3. chunk    pages -> chunks                  (fixed | recursive | Docling)
     4. index    vectors -> searchable store      (NumPy | FAISS | Chroma | BM25)
-    5. generate question + chunks -> answer      (transformers | Ollama)
+    5. generate question + chunks -> answer      (transformers | Ollama | OpenAI-compatible)
 
 To try a new option (another vector DB, another LLM backend...), add a class
 next to the existing ones and register it in the dict at the end of its section.
@@ -430,6 +430,7 @@ HF_LLMS = {
 class Generation:
     text: str
     stats: dict = field(default_factory=dict)
+    reasoning: str = ""  # hidden "thinking" some models write before the answer
 
 
 class HFGenerator:
@@ -562,6 +563,97 @@ class OllamaGenerator:
                 model_load_s=round(final.get("load_duration", 0) / ns, 2),
             ),
         )
+
+
+def openai_models(base_url: str) -> list[str]:
+    """Models an OpenAI-compatible server offers, or [] if it isn't reachable."""
+    import httpx
+
+    try:
+        r = httpx.get(f"{base_url.rstrip('/')}/models", timeout=2)
+        r.raise_for_status()
+        return sorted(m["id"] for m in r.json().get("data", []))
+    except Exception:
+        return []
+
+
+class OpenAICompatGenerator:
+    """Talks to any server with OpenAI's chat API: LM Studio, llama.cpp's
+    llama-server, vLLM, Ollama's /v1... The server runs the model.
+
+    Some models (Qwen3, DeepSeek-R1...) "think" before answering. Servers send
+    that text apart from the answer (`reasoning_content` or `reasoning`), so it
+    is kept apart here too, and both the first token of any kind and the first
+    token of the visible answer are timed.
+    """
+
+    def __init__(self, base_url: str, model: str, api_key: str = "not-needed"):
+        self.base_url, self.model_id, self.api_key = base_url.rstrip("/"), model, api_key
+
+    def generate(self, prompt, max_new_tokens=256, temperature=0.0, on_text=None):
+        import httpx
+
+        body = dict(
+            model=self.model_id,
+            messages=[{"role": "user", "content": prompt}],
+            max_tokens=max_new_tokens,
+            temperature=temperature,
+            stream=True,
+            stream_options={"include_usage": True},  # token counts in the last chunk
+        )
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        t0 = time.perf_counter()
+        first_any = first_text = None
+        text, reasoning, usage, n_deltas = "", "", {}, 0
+        with httpx.stream(
+            "POST", f"{self.base_url}/chat/completions", json=body, headers=headers, timeout=600
+        ) as r:
+            if r.status_code >= 400:
+                r.read()
+                raise RuntimeError(f"{r.status_code} from {self.base_url}: {r.text[:300]}")
+            for line in r.iter_lines():
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                msg = json.loads(data)
+                if msg.get("usage"):
+                    usage = msg["usage"]
+                for choice in msg.get("choices") or []:
+                    delta = choice.get("delta") or {}
+                    think = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                    piece = delta.get("content") or ""
+                    if (think or piece) and first_any is None:
+                        first_any = time.perf_counter()
+                    if think or piece:
+                        n_deltas += 1
+                    reasoning += think
+                    if piece:
+                        if first_text is None:
+                            first_text = time.perf_counter()
+                        text += piece
+                        if on_text:
+                            on_text(text)
+        end = time.perf_counter()
+
+        # Without usage from the server, count streamed pieces: about one token each.
+        generated = usage.get("completion_tokens") or n_deltas or None
+        details = usage.get("completion_tokens_details") or {}
+        gen_s = end - (first_any or end)
+        stats = dict(
+            prompt_tokens=usage.get("prompt_tokens"),
+            generated_tokens=generated,
+            tokens_counted_by="server" if usage.get("completion_tokens") else "stream pieces",
+            time_to_first_token_s=round((first_text or end) - t0, 2),
+            tokens_per_s=round(generated / gen_s, 1) if generated and gen_s > 0 else None,
+            total_s=round(end - t0, 2),
+        )
+        if reasoning:
+            stats["thinking_s"] = round((first_text or end) - (first_any or t0), 2)
+            stats["time_to_first_any_token_s"] = round((first_any or end) - t0, 2)
+            stats["reasoning_tokens"] = details.get("reasoning_tokens")
+        return Generation(text, stats, reasoning)
 
 
 # ----------------------------------------------------------------------------
