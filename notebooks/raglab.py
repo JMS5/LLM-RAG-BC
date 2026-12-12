@@ -431,6 +431,8 @@ class Generation:
     text: str
     stats: dict = field(default_factory=dict)
     reasoning: str = ""  # hidden "thinking" some models write before the answer
+    # stats["hit_token_limit"] is True when generation stopped at max_new_tokens,
+    # so the answer (or, for a thinking model, the thinking) was cut off.
 
 
 class HFGenerator:
@@ -497,6 +499,8 @@ class HFGenerator:
                 time_to_first_token_s=round((first or end) - t0, 2),
                 total_s=round(end - t0, 2),
                 tokens_per_s=round(n_gen / decode_s, 1) if decode_s > 0 else None,
+                # n_gen re-encodes the text, so it can be off by a token or two.
+                hit_token_limit=n_gen >= max_new_tokens - 2,
             ),
         )
 
@@ -561,6 +565,7 @@ class OllamaGenerator:
                 total_s=round(end - t0, 2),
                 tokens_per_s=round(final.get("eval_count", 0) / eval_s, 1) if eval_s else None,
                 model_load_s=round(final.get("load_duration", 0) / ns, 2),
+                hit_token_limit=final.get("done_reason") == "length",
             ),
         )
 
@@ -604,13 +609,19 @@ class OpenAICompatGenerator:
         headers = {"Authorization": f"Bearer {self.api_key}"}
         t0 = time.perf_counter()
         first_any = first_text = None
-        text, reasoning, usage, n_deltas = "", "", {}, 0
+        text, reasoning, usage, n_deltas, finish = "", "", {}, 0, None
         with httpx.stream(
             "POST", f"{self.base_url}/chat/completions", json=body, headers=headers, timeout=600
         ) as r:
             if r.status_code >= 400:
                 r.read()
                 raise RuntimeError(f"{r.status_code} from {self.base_url}: {r.text[:300]}")
+            if "text/event-stream" not in r.headers.get("content-type", ""):
+                # Some servers answer a wrong path with 200 and a JSON error, not a stream.
+                r.read()
+                raise RuntimeError(
+                    f"{self.base_url} didn't stream a reply (does the URL need /v1?): {r.text[:300]}"
+                )
             for line in r.iter_lines():
                 if not line.startswith("data:"):
                     continue
@@ -621,6 +632,7 @@ class OpenAICompatGenerator:
                 if msg.get("usage"):
                     usage = msg["usage"]
                 for choice in msg.get("choices") or []:
+                    finish = choice.get("finish_reason") or finish
                     delta = choice.get("delta") or {}
                     think = delta.get("reasoning_content") or delta.get("reasoning") or ""
                     piece = delta.get("content") or ""
@@ -648,6 +660,7 @@ class OpenAICompatGenerator:
             time_to_first_token_s=round((first_text or end) - t0, 2),
             tokens_per_s=round(generated / gen_s, 1) if generated and gen_s > 0 else None,
             total_s=round(end - t0, 2),
+            hit_token_limit=finish == "length",  # the server's "ran out of tokens"
         )
         if reasoning:
             stats["thinking_s"] = round((first_text or end) - (first_any or t0), 2)

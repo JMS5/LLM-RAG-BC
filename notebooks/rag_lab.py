@@ -747,7 +747,9 @@ def _(mo):
       (start its server, default `localhost:1234/v1`), llama.cpp's `llama-server`,
       vLLM, or Ollama's own `/v1`. Some servers load a model on its first request,
       so run twice and compare the second. Models that *think* first (Qwen3…) show
-      their reasoning apart, and the timings split thinking from answering.
+      their reasoning apart, and the timings split thinking from answering. Thinking
+      uses up **Max new tokens** too: give these models 1024 or more, or the answer
+      may never start.
 
     Edit the prompt to see how instructions change the answer. Keep `{context}`
     and `{question}` in it.
@@ -818,7 +820,11 @@ def _(backend, mo, rl, server_url):
         options=["float32", "bfloat16"], value="float32", inline=True,
         label="Precision (transformers)",
     )
-    max_new_tokens = mo.ui.slider(16, 1024, step=16, value=256, show_value=True, debounce=True, label="Max new tokens")
+    # Thinking models spend part of this budget thinking: give them 1024 or more.
+    max_new_tokens = mo.ui.slider(
+        steps=[16, 32, 64, 128, 256, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192],
+        value=256, show_value=True, debounce=True, label="Max new tokens",
+    )
     temperature = mo.ui.slider(0.0, 1.5, step=0.1, value=0.0, show_value=True, debounce=True, label="Temperature")
     prompt_template = mo.ui.text_area(value=rl.DEFAULT_PROMPT, rows=9, full_width=True, label="Prompt template")
     generate_button = mo.ui.run_button(label="Generate answer", kind="success")
@@ -905,9 +911,24 @@ def _(
         )
     )
     _s = _result.stats
+    _cut_off = None
+    if _s.get("hit_token_limit"):
+        if not _result.text and _result.reasoning:
+            _why = (f"The model used all {max_new_tokens.value} tokens thinking and was stopped "
+                    "before it started the answer.")
+        elif not _result.text:
+            _why = f"The model was stopped at {max_new_tokens.value} tokens before writing an answer."
+        else:
+            _why = f"The model was stopped at {max_new_tokens.value} tokens, so the answer is cut off."
+        _cut_off = mo.callout(
+            mo.md(f"**Out of tokens.** {_why} Raise **Max new tokens**"
+                  + (", or turn thinking off for this model in your server's settings." if _result.reasoning else ".")),
+            kind="warn",
+        )
     _stats = [
-        mo.stat(f"{_s['time_to_first_token_s']} s", label="Time to first token",
-                caption=f"{_s['thinking_s']} s of it thinking" if "thinking_s" in _s else None),
+        mo.stat(f"{_s['time_to_first_token_s']} s" if _result.text else "–", label="Time to first token",
+                caption=f"{_s['thinking_s']} s of it thinking" if _result.text and "thinking_s" in _s
+                else None if _result.text else "no answer text"),
         mo.stat(_s["tokens_per_s"] or "–", label="Tokens / second",
                 caption="thinking included" if _result.reasoning else None),
         mo.stat(_s["prompt_tokens"] or "–", label="Prompt tokens"),
@@ -917,11 +938,12 @@ def _(
     if _result.reasoning:
         _details = {"The model's thinking": mo.plain_text(_result.reasoning)} | _details
     mo.vstack(
-        [
+        [x for x in (
+            _cut_off,
             mo.callout(mo.md(_result.text or "_(empty answer)_"), kind="info"),
             mo.hstack(_stats, justify="start"),
             mo.accordion(_details),
-        ]
+        ) if x is not None]
     )
 
 
