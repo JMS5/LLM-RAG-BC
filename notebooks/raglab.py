@@ -70,6 +70,105 @@ def pdf_page_count(path: str) -> int:
     return len(PdfReader(path).pages)
 
 
+def render_page(path: str, page_no: int, width: int = 700) -> bytes:
+    """PNG of one PDF page (1-based), to look at next to the extracted text."""
+    import io
+
+    import pypdfium2 as pdfium
+
+    pdf = pdfium.PdfDocument(path)
+    try:
+        page = pdf[page_no - 1]
+        image = page.render(scale=width / page.get_width()).to_pil()
+    finally:
+        pdf.close()
+    buf = io.BytesIO()
+    image.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+# ----------------------------------------------------------------------------
+# Comparing parsers page by page
+# ----------------------------------------------------------------------------
+# A plain diff of pypdf text and Docling Markdown is mostly noise: Markdown
+# syntax, table pipes and line breaks differ everywhere. So both sides are
+# reduced to words first (Markdown stripped, hyphenated line breaks joined,
+# Unicode and case normalized) and compared as bags of words. Neither parser is
+# ground truth: the page image is.
+
+_MD_NOISE = re.compile(
+    r"<!--.*?-->"            # <!-- image --> placeholders
+    r"|^\s*\|?[\s:|-]+\|?\s*$"  # table separator rows |---|---|
+    r"|[#*_`|>]",             # heading, emphasis, code, table and quote marks
+    re.MULTILINE,
+)
+_WORD = re.compile(r"\w+(?:[.,'/-]\w+)*")
+
+
+def page_words(text: str) -> list[str]:
+    """Words of a page, normalized so pypdf text and Docling Markdown compare."""
+    import unicodedata
+
+    text = unicodedata.normalize("NFKC", text).replace("’", "'")
+    text = re.sub(r"(\w)-\s*\n\s*(\w)", r"\1\2", text)  # estabili-\ndade
+    text = _MD_NOISE.sub(" ", text)
+    return [w.lower() for w in _WORD.findall(text)]
+
+
+def compare_pages(a: ParsedDoc, b: ParsedDoc) -> list[dict]:
+    """One row per page both parsers read: word counts, coverage both ways and
+    a sample of the words only one side found."""
+    from collections import Counter
+
+    b_pages = dict(zip(b.page_numbers, b.pages))
+    rows = []
+    for page_no, a_text in zip(a.page_numbers, a.pages):
+        if page_no not in b_pages:
+            continue
+        wa, wb = Counter(page_words(a_text)), Counter(page_words(b_pages[page_no]))
+        only_a, only_b = wa - wb, wb - wa
+        na, nb = sum(wa.values()), sum(wb.values())
+        rows.append({
+            "page": page_no,
+            f"{a.parser} words": na,
+            f"{b.parser} words": nb,
+            # share of A's words that B also found (and the reverse)
+            f"{b.parser} has of {a.parser}": 1 - sum(only_a.values()) / na if na else 1.0,
+            f"{a.parser} has of {b.parser}": 1 - sum(only_b.values()) / nb if nb else 1.0,
+            f"only {a.parser}": " ".join(w for w, _ in only_a.most_common(8)),
+            f"only {b.parser}": " ".join(w for w, _ in only_b.most_common(8)),
+        })
+    return rows
+
+
+def highlight_unique(text: str, other: str) -> str:
+    """HTML of `text` with the words that `other` lacks marked."""
+    import html
+    import unicodedata
+
+    from collections import Counter
+
+    remaining = Counter(page_words(other))
+    out, last = [], 0
+    norm = unicodedata.normalize("NFKC", text).replace("’", "'")
+    norm = re.sub(r"(\w)-\s*\n\s*(\w)", r"\1\2", norm)  # same joining as page_words
+    placeholders = [c.span() for c in re.finditer(r"<!--.*?-->", norm)]
+    for m in _WORD.finditer(norm):
+        out.append(html.escape(norm[last:m.start()]))
+        word = m.group()
+        key = word.lower()
+        if any(a <= m.start() < b for a, b in placeholders):  # <!-- image -->
+            out.append(html.escape(word))
+        elif remaining[key] > 0:
+            remaining[key] -= 1
+            out.append(html.escape(word))
+        else:
+            out.append(f"<mark>{html.escape(word)}</mark>")
+        last = m.end()
+    out.append(html.escape(norm[last:]))
+    return "".join(out)
+
+
 # Text inside pictures: shared with criar_db_doclin.py (see docling_pictures.py).
 import sys as _sys
 from pathlib import Path as _Path
@@ -105,7 +204,6 @@ def _docling_convert(path: str, max_pages: int, do_ocr: bool, do_tables: bool):
     return doc, time.perf_counter() - t0
 
 
-@lru_cache(maxsize=8)
 def parse(
     path: str,
     parser: str,
@@ -116,8 +214,17 @@ def parse(
 ) -> ParsedDoc:
     """Parse the first `max_pages` pages. Cached: same arguments, same result.
 
-    `picture_mode` only affects the Docling page Markdown (see PICTURE_TEXT).
+    Switching parsers and back reuses the earlier result while the options stay
+    the same. pypdf ignores the Docling-only options, so they don't split its
+    cache. `picture_mode` only affects the Docling page Markdown (see PICTURE_TEXT).
     """
+    if parser == "pypdf":
+        do_ocr, do_tables, picture_mode = False, True, DEFAULT_PICTURE_TEXT
+    return _parse(path, parser, max_pages, do_ocr, do_tables, picture_mode)
+
+
+@lru_cache(maxsize=8)
+def _parse(path, parser, max_pages, do_ocr, do_tables, picture_mode) -> ParsedDoc:
     t0 = time.perf_counter()
 
     if parser == "pypdf":

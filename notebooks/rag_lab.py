@@ -227,6 +227,141 @@ def _(mo, parsed, preview_page):
 @app.cell
 def _(mo):
     mo.md(r"""
+    ### Compare parsers, page by page
+
+    Parses the same pages with **pypdf** and **Docling**, using the options above,
+    and compares them word by word. A plain diff would be mostly noise, because
+    Docling writes Markdown and breaks lines differently, so both sides are reduced
+    to words first: Markdown removed, hyphenated line breaks joined, case ignored.
+
+    The table shows, for each page, how much of one parser's text the other also
+    found. Low numbers point to the pages worth opening:
+
+    - words **only pypdf** found are usually running headers, footers and page
+      numbers (Docling drops those on purpose), or text Docling filed under a
+      picture when pictures are set to *skip*;
+    - words **only Docling** found are usually OCR'd text or text in pictures.
+
+    Neither parser is the truth: the page image is. Results are cached, so once a
+    parser has read the pages, comparing again is instant.
+    """)
+    return
+
+
+@app.cell
+def _(mo):
+    compare_button = mo.ui.run_button(label="Compare pypdf and Docling")
+    compare_button
+    return (compare_button,)
+
+
+@app.cell
+def _(compare_button, mo, parse_form, pdf_select, rl):
+    mo.stop(not compare_button.value, mo.md("_Press **Compare** to parse with both parsers._"))
+    mo.stop(parse_form.value is None, mo.md("_Choose the parse options above first._"))
+    _o = parse_form.value
+    with mo.status.spinner(
+        title="Parsing with pypdf and Docling…",
+        subtitle="Instant if both have read these pages with these options.",
+    ):
+        cmp_a, cmp_b = (
+            rl.parse(pdf_select.value, _p, _o["max_pages"], _o["do_ocr"], _o["do_tables"],
+                     _o["picture_mode"])
+            for _p in ("pypdf", "docling")
+        )
+    cmp_rows = rl.compare_pages(cmp_a, cmp_b)
+    _cov = [
+        (r["page"], r["docling has of pypdf"], r["pypdf has of docling"]) for r in cmp_rows
+    ]
+    mo.vstack(
+        [
+            mo.hstack(
+                [
+                    mo.stat(len(cmp_rows), label="Pages compared"),
+                    mo.stat(
+                        f"{sum(c[1] for c in _cov) / max(1, len(_cov)):.0%}",
+                        label="Docling has of pypdf", caption="average share of pypdf's words",
+                    ),
+                    mo.stat(
+                        f"{sum(c[2] for c in _cov) / max(1, len(_cov)):.0%}",
+                        label="pypdf has of Docling", caption="average share of Docling's words",
+                    ),
+                ],
+                justify="start",
+            ),
+            mo.ui.table(
+                cmp_rows,
+                selection=None,
+                format_mapping={
+                    "docling has of pypdf": "{:.0%}".format,
+                    "pypdf has of docling": "{:.0%}".format,
+                },
+                wrapped_columns=["only pypdf", "only docling"],
+                page_size=10,
+                label="Per page (click a header to sort)",
+            ),
+        ]
+    )
+    return cmp_a, cmp_b, cmp_rows
+
+
+@app.cell
+def _(cmp_rows, mo):
+    # Defaults to the page where the parsers disagree most.
+    _labels = {
+        f"p. {r['page']} · {r['docling has of pypdf']:.0%} / {r['pypdf has of docling']:.0%}": r
+        for r in cmp_rows
+    }
+    cmp_page = mo.ui.dropdown(
+        options={k: r["page"] for k, r in _labels.items()},
+        value=min(
+            _labels,
+            key=lambda k: min(_labels[k]["docling has of pypdf"], _labels[k]["pypdf has of docling"]),
+        ),
+        label="Page (Docling has of pypdf / pypdf has of Docling)",
+    )
+    cmp_page
+    return (cmp_page,)
+
+
+@app.cell
+def _(cmp_a, cmp_b, cmp_page, mo, pdf_select, rl):
+    _n = cmp_page.value
+    _ta = cmp_a.pages[cmp_a.page_numbers.index(_n)]
+    _tb = cmp_b.pages[cmp_b.page_numbers.index(_n)]
+    _box = (
+        "white-space: pre-wrap; font-size: 0.8rem; line-height: 1.35; "
+        "max-height: 75vh; overflow: auto; padding: 0.5rem; "
+        "border: 1px solid var(--gray-6, #ddd); border-radius: 6px"
+    )
+
+    def _col(title, body):
+        return mo.vstack([mo.md(f"**{title}**"), body], gap=0.25)
+
+    mo.vstack(
+        [
+            mo.md(
+                "<mark>Highlighted</mark> words are missing from the other parser's text "
+                "(as many times as they're missing). Docling's column is its Markdown source."
+            ),
+            mo.hstack(
+                [
+                    _col("Page image", mo.image(rl.render_page(pdf_select.value, _n), width="100%")),
+                    _col("pypdf", mo.Html(f'<div style="{_box}">{rl.highlight_unique(_ta, _tb)}</div>')),
+                    _col("Docling", mo.Html(f'<div style="{_box}">{rl.highlight_unique(_tb, _ta)}</div>')),
+                ],
+                widths="equal",
+                align="start",
+                gap=1,
+            ),
+        ]
+    )
+    return
+
+
+@app.cell
+def _(mo):
+    mo.md(r"""
     ## 2 · Embedding model
 
     An **embedding model** turns a text into a vector (a list of numbers) so that
