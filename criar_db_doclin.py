@@ -39,8 +39,10 @@ MODELO_EMBEDDING = (
 
 # Texto dentro de figuras (linhas do tempo, diagramas, infográficos).
 # O Docling extrai esse texto, mas por padrão o descarta nos chunks.
-#   "include": inclui o texto da figura nos chunks (recomendado)
-#   "skip":    comportamento padrão do Docling (só "<!-- image -->")
+#   "include":     inclui o texto da figura, sem as linhas que são só números,
+#                  datas ou marcações de eixo de gráficos (recomendado)
+#   "include_all": inclui todo o texto da figura
+#   "skip":        comportamento padrão do Docling (só "<!-- image -->")
 # Ao mudar este valor, recrie o banco: os chunks e seus ids mudam.
 TEXTO_EM_FIGURAS = "include"
 

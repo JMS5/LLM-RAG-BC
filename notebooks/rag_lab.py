@@ -71,8 +71,10 @@ def _(mo):
     timeline, diagram or infographic as a *picture*. Docling still extracts the
     text in it, as child items of the picture, but by default its Markdown and its
     chunkers skip those children and show only `<!-- image -->`. **include** emits
-    that text as one plain block after the placeholder; **skip** is Docling's
-    default. Switching it is fast: the layout model doesn't run again.
+    that text as one plain block after the placeholder, leaving out lines that are
+    only numbers, dates or axis ticks: in a chart-heavy report like the Stability
+    Report those are a quarter of the picture text and mean nothing out of their
+    chart. **include all** keeps every line; **skip** is Docling's default. Switching it is fast: the layout model doesn't run again.
 
     *Try:* parse the Stability Report with both parsers and compare page previews
     that have tables or two columns. Then parse `timeline-test.pdf` with Docling,
@@ -163,7 +165,10 @@ def _(mo, parse_form, pdf_select, rl, set_metrics):
             pdf_select.value, _o["parser"], _o["max_pages"], _o["do_ocr"], _o["do_tables"],
             _o["picture_mode"],
         )
-    _pics = rl.picture_stats(parsed.docling_doc) if parsed.docling_doc is not None else None
+    _pics = (
+        rl.picture_stats(parsed.docling_doc, parsed.picture_mode)
+        if parsed.docling_doc is not None else None
+    )
 
     set_metrics(
         lambda m: rl.update_stage(
@@ -178,6 +183,7 @@ def _(mo, parse_form, pdf_select, rl, set_metrics):
                 picture_text=parsed.picture_mode if _pics else None,
                 pictures=_pics["pictures"] if _pics else None,
                 picture_chars=_pics["chars"] if _pics else None,
+                picture_chars_kept=_pics["chars_emitted"] if _pics else None,
                 seconds=round(parsed.seconds, 2),
                 s_per_page=round(parsed.seconds / max(1, len(parsed.pages)), 3),
             ),
@@ -193,7 +199,7 @@ def _(mo, parse_form, pdf_select, rl, set_metrics):
             *(
                 [mo.stat(_pics["pictures"], label="Pictures",
                          caption=f"{_pics['chars']:,} chars of text inside, "
-                                 + ("included" if parsed.picture_mode == "include" else "skipped"))]
+                                 f"{_pics['chars_emitted']:,} kept")]
                 if _pics else []
             ),
         ],
