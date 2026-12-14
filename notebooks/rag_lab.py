@@ -67,8 +67,16 @@ def _(mo):
       paragraphs and tables, then puts them in reading order. Much slower on a CPU,
       but it keeps the structure, which the Docling chunkers in step 3 use.
 
+    **Text inside pictures** (Docling only). The layout model often labels a
+    timeline, diagram or infographic as a *picture*. Docling still extracts the
+    text in it, as child items of the picture, but by default its Markdown and its
+    chunkers skip those children and show only `<!-- image -->`. **include** emits
+    that text as one plain block after the placeholder; **skip** is Docling's
+    default. Switching it is fast: the layout model doesn't run again.
+
     *Try:* parse the Stability Report with both parsers and compare page previews
-    that have tables or two columns.
+    that have tables or two columns. Then parse `timeline-test.pdf` with Docling,
+    page 2, once with each picture setting.
     """)
 
 
@@ -118,7 +126,7 @@ def _(mo, pdf_select, rl):
     n_pages_total = rl.pdf_page_count(pdf_select.value)
 
     parse_form = (
-        mo.md("{parser}\n\n{max_pages}\n\n{do_ocr}\n\n{do_tables}")
+        mo.md("{parser}\n\n{max_pages}\n\n{do_ocr}\n\n{do_tables}\n\n{picture_mode}")
         .batch(
             parser=mo.ui.radio(
                 options={label: key for key, label in rl.PARSERS.items()},
@@ -131,6 +139,11 @@ def _(mo, pdf_select, rl):
             ),
             do_ocr=mo.ui.checkbox(False, label="OCR (Docling only, for scanned pages; slow)"),
             do_tables=mo.ui.checkbox(True, label="Table structure (Docling only)"),
+            picture_mode=mo.ui.radio(
+                options={label: key for key, label in rl.PICTURE_TEXT.items()},
+                value=rl.PICTURE_TEXT[rl.DEFAULT_PICTURE_TEXT],
+                label="**Text inside pictures** (Docling only)",
+            ),
         )
         .form(submit_button_label="Parse", bordered=True)
     )
@@ -147,8 +160,10 @@ def _(mo, parse_form, pdf_select, rl, set_metrics):
         subtitle="Docling downloads its layout models the first time.",
     ):
         parsed = rl.parse(
-            pdf_select.value, _o["parser"], _o["max_pages"], _o["do_ocr"], _o["do_tables"]
+            pdf_select.value, _o["parser"], _o["max_pages"], _o["do_ocr"], _o["do_tables"],
+            _o["picture_mode"],
         )
+    _pics = rl.picture_stats(parsed.docling_doc) if parsed.docling_doc is not None else None
 
     set_metrics(
         lambda m: rl.update_stage(
@@ -160,6 +175,9 @@ def _(mo, parse_form, pdf_select, rl, set_metrics):
                 pages=len(parsed.pages),
                 ocr=_o["do_ocr"],
                 tables=_o["do_tables"],
+                picture_text=parsed.picture_mode if _pics else None,
+                pictures=_pics["pictures"] if _pics else None,
+                picture_chars=_pics["chars"] if _pics else None,
                 seconds=round(parsed.seconds, 2),
                 s_per_page=round(parsed.seconds / max(1, len(parsed.pages)), 3),
             ),
@@ -172,6 +190,12 @@ def _(mo, parse_form, pdf_select, rl, set_metrics):
             mo.stat(f"{parsed.n_chars:,}", label="Characters"),
             mo.stat(f"{parsed.seconds:.1f} s", label="Parse time",
                     caption=f"{parsed.seconds / max(1, len(parsed.pages)):.2f} s/page"),
+            *(
+                [mo.stat(_pics["pictures"], label="Pictures",
+                         caption=f"{_pics['chars']:,} chars of text inside, "
+                                 + ("included" if parsed.picture_mode == "include" else "skipped"))]
+                if _pics else []
+            ),
         ],
         justify="start",
     )

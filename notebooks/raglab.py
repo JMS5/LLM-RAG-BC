@@ -47,6 +47,7 @@ class ParsedDoc:
     pages: list[str]  # text (or Markdown) of each page
     seconds: float
     docling_doc: object | None = None  # DoclingDocument, for Docling chunkers
+    picture_mode: str = "include"  # see PICTURE_TEXT; used by the Docling chunkers
 
     @property
     def n_chars(self) -> int:
@@ -69,6 +70,41 @@ def pdf_page_count(path: str) -> int:
     return len(PdfReader(path).pages)
 
 
+# Text inside pictures: shared with criar_db_doclin.py (see docling_pictures.py).
+import sys as _sys
+from pathlib import Path as _Path
+
+_sys.path.insert(0, str(_Path(__file__).resolve().parent.parent))
+from docling_pictures import (  # noqa: E402
+    DEFAULT_PICTURE_TEXT,
+    PICTURE_TEXT,
+    chunking_serializer_provider,
+    docling_markdown,
+    picture_stats,
+    picture_text,
+)
+
+
+@lru_cache(maxsize=4)
+def _docling_convert(path: str, max_pages: int, do_ocr: bool, do_tables: bool):
+    """Run Docling once per file/options; returns (DoclingDocument, seconds).
+
+    Cached apart from parse() so that switching picture_mode re-serializes the
+    document instead of running the layout model again.
+    """
+    from docling.datamodel.base_models import InputFormat
+    from docling.datamodel.pipeline_options import PdfPipelineOptions
+    from docling.document_converter import DocumentConverter, PdfFormatOption
+
+    t0 = time.perf_counter()
+    options = PdfPipelineOptions(do_ocr=do_ocr, do_table_structure=do_tables)
+    converter = DocumentConverter(
+        format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=options)}
+    )
+    doc = converter.convert(path, page_range=(1, max_pages)).document
+    return doc, time.perf_counter() - t0
+
+
 @lru_cache(maxsize=8)
 def parse(
     path: str,
@@ -76,8 +112,12 @@ def parse(
     max_pages: int,
     do_ocr: bool = False,
     do_tables: bool = True,
+    picture_mode: str = DEFAULT_PICTURE_TEXT,
 ) -> ParsedDoc:
-    """Parse the first `max_pages` pages. Cached: same arguments, same result."""
+    """Parse the first `max_pages` pages. Cached: same arguments, same result.
+
+    `picture_mode` only affects the Docling page Markdown (see PICTURE_TEXT).
+    """
     t0 = time.perf_counter()
 
     if parser == "pypdf":
@@ -89,18 +129,10 @@ def parse(
         return ParsedDoc("pypdf", list(range(1, n + 1)), pages, time.perf_counter() - t0)
 
     if parser == "docling":
-        from docling.datamodel.base_models import InputFormat
-        from docling.datamodel.pipeline_options import PdfPipelineOptions
-        from docling.document_converter import DocumentConverter, PdfFormatOption
-
-        options = PdfPipelineOptions(do_ocr=do_ocr, do_table_structure=do_tables)
-        converter = DocumentConverter(
-            format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=options)}
-        )
-        doc = converter.convert(path, page_range=(1, max_pages)).document
+        doc, seconds = _docling_convert(path, max_pages, do_ocr, do_tables)
         page_numbers = sorted(doc.pages.keys())
-        pages = [doc.export_to_markdown(page_no=p) for p in page_numbers]
-        return ParsedDoc("docling", page_numbers, pages, time.perf_counter() - t0, doc)
+        pages = [docling_markdown(doc, p, picture_mode) for p in page_numbers]
+        return ParsedDoc("docling", page_numbers, pages, seconds, doc, picture_mode)
 
     raise ValueError(f"Unknown parser: {parser}")
 
@@ -245,7 +277,8 @@ def _docling_chunks(chunker, doc: ParsedDoc, contextualize: bool) -> list[Chunk]
 def chunk_docling_hierarchical(doc: ParsedDoc, contextualize: bool) -> list[Chunk]:
     from docling.chunking import HierarchicalChunker
 
-    return _docling_chunks(HierarchicalChunker(), doc, contextualize)
+    chunker = HierarchicalChunker(serializer_provider=chunking_serializer_provider(doc.picture_mode))
+    return _docling_chunks(chunker, doc, contextualize)
 
 
 def chunk_docling_hybrid(
@@ -259,6 +292,7 @@ def chunk_docling_hybrid(
     chunker = HybridChunker(
         tokenizer=HuggingFaceTokenizer(tokenizer=tokenizer, max_tokens=max_tokens),
         merge_peers=merge_peers,
+        serializer_provider=chunking_serializer_provider(doc.picture_mode),
     )
     return _docling_chunks(chunker, doc, contextualize)
 

@@ -18,6 +18,8 @@ from langchain_docling.loader import ExportType
 from langchain_chroma import Chroma
 from langchain_huggingface import HuggingFaceEmbeddings
 
+from docling_pictures import chunking_serializer_provider
+
 
 # ============================================================
 # CONFIGURAÇÕES
@@ -34,6 +36,13 @@ MODELO_EMBEDDING = (
     "sentence-transformers/"
     "paraphrase-multilingual-MiniLM-L12-v2"
 )
+
+# Texto dentro de figuras (linhas do tempo, diagramas, infográficos).
+# O Docling extrai esse texto, mas por padrão o descarta nos chunks.
+#   "include": inclui o texto da figura nos chunks (recomendado)
+#   "skip":    comportamento padrão do Docling (só "<!-- image -->")
+# Ao mudar este valor, recrie o banco: os chunks e seus ids mudam.
+TEXTO_EM_FIGURAS = "include"
 
 
 # ============================================================
@@ -84,7 +93,8 @@ def carregar_chunks_docling(arquivos_pdf):
 
     chunker = HybridChunker(
         tokenizer=MODELO_EMBEDDING,
-        merge_peers=True
+        merge_peers=True,
+        serializer_provider=chunking_serializer_provider(TEXTO_EM_FIGURAS),
     )
 
     carregador = DoclingLoader(
