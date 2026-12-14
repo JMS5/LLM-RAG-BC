@@ -522,12 +522,59 @@ class BM25Store:
         return [(int(i), float(scores[i])) for i in top]
 
 
+class HybridStore:
+    """BM25 and exact embedding search, merged by reciprocal rank fusion (RRF).
+
+    Each method ranks its own `candidates` best chunks. A chunk then scores
+        1 / (rrf_k + embedding rank)  +  bm25_weight / (rrf_k + BM25 rank)
+    summed over the lists it appears in. Only ranks are used, never the raw
+    scores: cosine similarity and BM25 live on different scales, and ranks
+    side-step that. rrf_k = 60 is the usual constant; it keeps the top rank
+    from dominating, so a chunk that both methods rank fairly high beats one
+    that only one method ranks first. Chunks with a BM25 score of 0 (no
+    question word in them) get nothing from BM25.
+    """
+
+    name = "Hybrid (BM25 + embeddings, RRF)"
+    uses_embeddings = True
+    approximates_exact = False  # differs from exact search on purpose: no recall
+
+    def __init__(self, rrf_k: int = 60, candidates: int = 50, bm25_weight: float = 1.0):
+        self.rrf_k, self.candidates, self.bm25_weight = rrf_k, candidates, bm25_weight
+        self.last_ranks: dict[int, tuple[int | None, int | None]] = {}
+
+    def build(self, vectors, chunks):
+        self.dense, self.sparse = NumpyStore(), BM25Store()
+        self.dense.build(vectors, chunks)
+        self.sparse.build(vectors, chunks)
+
+    def search(self, query, qvec, k):
+        n = max(k, self.candidates)
+        ranks: dict[int, list] = {}
+        for rank, (i, _) in enumerate(self.dense.search(query, qvec, n), start=1):
+            ranks.setdefault(i, [None, None])[0] = rank
+        for rank, (i, score) in enumerate(self.sparse.search(query, qvec, n), start=1):
+            if score <= 0:
+                break
+            ranks.setdefault(i, [None, None])[1] = rank
+        fused = {
+            i: (1 / (self.rrf_k + e) if e else 0.0)
+            + (self.bm25_weight / (self.rrf_k + b) if b else 0.0)
+            for i, (e, b) in ranks.items()
+        }
+        top = sorted(fused.items(), key=lambda kv: -kv[1])[:k]
+        # (embedding rank, BM25 rank) of each result, None = not in that list's top n
+        self.last_ranks = {i: tuple(ranks[i]) for i, _ in top}
+        return [(int(i), float(s)) for i, s in top]
+
+
 STORES = {
     "numpy": NumpyStore,
     "faiss_flat": FaissFlatStore,
     "faiss_hnsw": FaissHNSWStore,
     "chroma": ChromaStore,
     "bm25": BM25Store,
+    "hybrid": HybridStore,
 }
 
 

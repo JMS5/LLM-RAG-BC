@@ -657,6 +657,8 @@ def _(mo):
       `M` is links per node (bigger: better recall, more memory, slower build).
     - **BM25** ignores embeddings and scores keyword overlap. The classic baseline
       for exact terms, numbers and names.
+    - **Hybrid** runs exact embedding search and BM25, then merges the two
+      rankings with *reciprocal rank fusion* (see section 5).
 
     Embedding is the slow part. Press the button again after changing the chunks or
     the model.
@@ -762,7 +764,16 @@ def _(mo):
       Lower `efSearch` makes HNSW faster but less exact; with a few hundred chunks
       it is usually perfect, so the gap only shows on bigger documents;
     - **BM25** often disagrees with the embedding stores. That's the point of
-      *hybrid search*, which combines both.
+      the **Hybrid** store, which combines both.
+
+    **How Hybrid merges them.** Cosine similarities (about 0 to 1) and BM25 scores
+    (unbounded, different for every question) can't be added. So Hybrid uses only
+    **ranks**: each method ranks its 50 best chunks, and a chunk scores
+    `1/(60 + embedding rank) + w/(60 + BM25 rank)`. The 60 flattens the curve, so
+    a chunk both methods rank fairly high beats one only a single method ranks
+    first. **BM25 weight** `w` tilts the mix: 0 is plain embedding search, higher
+    favors exact words. With Hybrid as the result source, each result shows its
+    rank in both lists.
     """)
 
 
@@ -780,17 +791,23 @@ def _(mo, pdf_select, stores):
     query = mo.ui.text_area(value=_q, label="Question", full_width=True, rows=2)
     top_k = mo.ui.slider(1, 20, value=5, show_value=True, debounce=True, label="Top k")
     ef_search = mo.ui.slider(1, 256, value=16, show_value=True, debounce=True, label="HNSW efSearch (FAISS)")
+    bm25_weight = mo.ui.slider(
+        0, 3, step=0.25, value=1, show_value=True, debounce=True, label="Hybrid: BM25 weight"
+    )
     main_store = mo.ui.dropdown(
         options={_s.name: _k for _k, _s in stores.items()},
         value=next(iter(stores.values())).name,
         label="Show results from",
     )
-    mo.vstack([query, mo.hstack([top_k, ef_search, main_store], justify="start")])
-    return ef_search, main_store, query, top_k
+    mo.vstack(
+        [query, mo.hstack([top_k, ef_search, bm25_weight, main_store], justify="start", wrap=True)]
+    )
+    return bm25_weight, ef_search, main_store, query, top_k
 
 
 @app.cell
 def _(
+    bm25_weight,
     chunks,
     ef_search,
     embedder,
@@ -807,6 +824,8 @@ def _(
     mo.stop(not query.value.strip(), mo.md("_Type a question._"))
     if "faiss_hnsw" in stores:
         stores["faiss_hnsw"].index.hnsw.efSearch = ef_search.value
+    if "hybrid" in stores:
+        stores["hybrid"].bm25_weight = bm25_weight.value
 
     _t0 = time.perf_counter()
     query_vector = embedder.embed_query(query.value)
@@ -820,7 +839,7 @@ def _(
     _exact = {i for i, _ in _results[_exact_key]} if _exact_key else None
 
     def _recall(key):
-        if not _exact or not stores[key].uses_embeddings:
+        if not _exact or not getattr(stores[key], "approximates_exact", stores[key].uses_embeddings):
             return None
         return round(len({i for i, _ in _results[key]} & _exact) / len(_exact), 2)
 
@@ -847,6 +866,7 @@ def _(
                 store=main_store.value,
                 k=top_k.value,
                 ef_search=ef_search.value,
+                bm25_weight=bm25_weight.value if main_store.value == "hybrid" else None,
                 query_embed_ms=round(query_embed_ms, 1),
                 search_ms=round(_latency[main_store.value], 3),
                 recall_vs_exact=_recall(main_store.value),
@@ -863,14 +883,23 @@ def _(
 
 
 @app.cell
-def _(main_store, mo, retrieved, retrieved_hits):
+def _(main_store, mo, retrieved, retrieved_hits, stores):
+    # Hybrid remembers where each result ranked in the embedding and BM25 lists.
+    _ranks = getattr(stores[main_store.value], "last_ranks", {})
+
+    def _rank_note(i):
+        if i not in _ranks:
+            return ""
+        e, b = _ranks[i]
+        return f" · embedding rank {e or '–'} · BM25 rank {b or '–'}"
+
     mo.vstack(
         [mo.md(f"#### Top {len(retrieved)} from {main_store.selected_key}")]
         + [
             mo.callout(
                 mo.vstack(
                     [
-                        mo.md(f"**#{_r + 1}** · score {_s:.3f} · chunk {_i} · page {_c.page}"
+                        mo.md(f"**#{_r + 1}** · score {_s:.4f}{_rank_note(_i)} · chunk {_i} · page {_c.page}"
                               + (f" · _{_c.headings}_" if _c.headings else "")),
                         mo.plain_text(_c.text),
                     ]
